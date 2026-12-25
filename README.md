@@ -1,53 +1,84 @@
-# OpenCodex patch: Gemini through the Antigravity CLI
+# Gemini in Codex through the Antigravity CLI
 
-[OpenCodex](https://github.com/lidge-jun/opencodex) can serve Gemini models in the Codex app by driving the Antigravity CLI (`agy acp`). This patch for OpenCodex 2.100.11 makes those Gemini models behave more like Claude or GPT in Codex. It keeps one agy session per Codex chat, reports token usage so Codex can compact long chats, and turns agy's quota and failure notices into errors.
+This [patch](opencodex-2.100.11-agy-acp.patch) for [OpenCodex](https://github.com/lidge-jun/opencodex) **2.100.11** lets Gemini use Codex tools, continue a chat across tool calls and resume after a proxy restart. It uses the `antigravity-acp` provider and the Google account signed in to `agy` on the proxy host.
 
-Tested with OpenCodex 2.100.11, Antigravity CLI 1.5.20 and the Codex app server 0.172 on Linux.
-
-## What changes
-
-- **One agy session per chat.** OpenCodex keeps each chat's agy process (up to 6 idle processes, 15 minutes each) and continues its session after every Codex tool call, so Gemini doesn't reread the whole conversation. Gemini's prompt cache then covers most of each step. The approach follows Multica PR 11690.
-- **Resume.** When the process is gone, for example after a proxy restart, the chat's next turn within 30 minutes resumes the saved session in a new process. This also applies after you press Stop or a turn fails.
-- **Older history on fresh sessions.** agy cuts a single message at about 192 KB. A fresh session sends the latest ~180 KB of the chat as the message, and up to 300 KB of earlier conversation in agy's own system prompt (`_meta.antigravity.systemPrompt.append`), which agy doesn't cut. Codex's instructions go there too.
-- **Token usage.** Every response reports the size of the chat, so Codex shows how full the context is and compacts automatically. agy's own token counts go to the OpenCodex usage log when agy reports them.
-- **Compaction.** Codex's compaction request keeps the chat's tools and instructions, so it continues the chat's agy session and Gemini writes the summary from the conversation it already has.
-- **Errors.** agy's "Individual quota reached" notice becomes a quota error, and its "agent executor error" notice becomes an ordinary failure. Neither is saved in the chat as Gemini's answer. For the quota error, Codex shows its standard "Quota exceeded" message, and the reset time is in the OpenCodex request log.
-- **Waiting.** A hook blocks agy's own timer tool (`schedule`), because a Codex chat can't wake agy later. Gemini is told to wait inside a Codex tool call, such as a command that sleeps or polls. agy's plan and checklist tools no longer break session reuse.
-- **Long tool results.** A tool result over 40 KB keeps its beginning and end, and Gemini is told to split large file reads over several calls.
-
-Session reuse, resume and compaction in the chat's session apply to the Gemini 4 Neon, Gemini 4 Carbon and the two Orchestrator models, and only when OpenCodex runs on Linux. Other models and platforms start a fresh agy session for every request.
-
-## Policy change
-
-OpenCodex refuses some turns on this route, citing Google's terms for `agy acp`, which cover interactive, user-directed use. This patch lets Codex's **automatic compaction** of a Gemini chat run on Gemini. Sub-agent turns, Codex memory turns and combo routing are still refused, so a sub-agent started from a Gemini chat needs a GPT or Claude model.
-
-To keep OpenCodex's original rule, copy `src/adapters/agy-acp/policy.ts` back from the backup that `apply.sh` makes. Codex then can't compact a Gemini chat automatically, and you run `/compact` yourself.
+**Keep the proxy on a trusted, single-user loopback listener.** This patch allows local subagents, memory turns, automatic compaction, combo routing and fallback by default. It leaves your model choices unchanged. OpenCodex still refuses remote ACP requests, but a relay that hides the original peer can make them appear local.
 
 ## Install
 
-You need OpenCodex 2.100.11 installed with npm (`npm install -g @bitkyc08/opencodex@2.100.11`), the Antigravity CLI signed in (run `agy` once), and the `patch` command.
+Use a clean copy of OpenCodex 2.100.11. You need Bash, Node.js, npm, Git, GNU `patch` and Antigravity CLI 1.5.3 or newer. Sign in on the proxy host with `agy acp --login`. Leave API keys and account pools off the ACP provider.
 
 ```bash
+npm install -g @bitkyc08/opencodex@2.100.11
 git clone https://github.com/liyy2/opencodex-agy-patch.git
 cd opencodex-agy-patch
 ./apply.sh
-ocx restart
 ```
 
-`apply.sh` finds the installed package with `npm root -g` and checks that it is version 2.100.11. It then checks that the patch applies, copies the package's `src` folder to `~/.opencodex/agy-patch-backup-<time>`, and applies the patch. If the package lives somewhere else, set `OPENCODEX_PKG` to its folder. `OPENCODEX_AGY_PATCH_BACKUP` picks a different backup folder. If npm installs global packages in a system folder, run the script with the permissions that folder needs.
+**Already using the previous patch?** [Undo it](#undo) with your old checkout before pulling, or reinstall the clean npm package. Then run `git pull --ff-only` and `./apply.sh` in the checkout. The new patch includes all earlier changes.
 
-`ocx update` replaces the patched files, and the patch only fits 2.100.11.
+The installer checks the version, runs a dry run, backs up `src` and applies the patch. Override either default if needed.
 
-To undo the patch:
+| Variable | Default |
+| --- | --- |
+| `OPENCODEX_PKG` | `$(npm root -g)/@bitkyc08/opencodex` |
+| `OPENCODEX_AGY_PATCH_BACKUP` | `~/.opencodex/agy-patch-backup-<timestamp>` |
 
-```bash
-patch -R -p1 -d "$(npm root -g)/@bitkyc08/opencodex" < opencodex-2.100.11-agy-acp.patch
-ocx restart
+Restart the proxy through its supervisor or use `ocx restart` for a manually managed proxy. Enable **Antigravity CLI (ACP, local)** in OpenCodex and select a model your CLI offers, such as `antigravity-acp/gemini-4-neon`.
+
+`ocx update` replaces the patched files. This patch fits only 2.100.11.
+
+## Session reuse and limits
+
+Linux supports session reuse for `gemini-4-neon`, `gemini-4-carbon`, `gemini-pro-orchestrator-neon` and `gemini-pro-orchestrator`. Other models and platforms start a fresh session per request.
+
+OpenCodex sends only new messages when the chat identity, transcript, assistant output and pending tool call match. Subagents need their own thread IDs. Changing the model, reasoning effort, instructions, tools or CLI executable can start a fresh session.
+
+| What OpenCodex keeps | Limit |
+| --- | --- |
+| Idle `agy` processes | Six for up to 15 minutes each |
+| Resume checkpoints in `agy-acp-sessions.json` | 64 for up to 30 minutes from saving, including across proxy restarts |
+| Recent text on a fresh session | 180,000 bytes |
+| Earlier text on a fresh session | Up to 300,000 bytes marked as history in the system prompt when `agy` supports appending to it |
+| Each tool result | 40,000 bytes, keeping both ends |
+
+A stopped or failed continuation can resume from the previous checkpoint. The CLI may still remember the interrupted message. Completed tool actions remain in effect.
+
+OpenCodex estimates context use from the full chat and records CLI token counts when available. Compaction keeps the instructions and tool definitions so Gemini can summarize in the existing session. A fresh session can lose older history, so consider `/compact` before changing models in a long chat.
+
+## Tools and errors
+
+- **Tool execution.** The MCP bridge captures calls for Codex to run with its sandbox and approvals. On POSIX systems, hooks block `agy`'s timer and built-in tools for commands, files, subagents, workflows, web search and questions. Gemini gets guidance on splitting large reads, waiting inside a client call and formatting math in Markdown tables.
+- **Discovery.** OpenCodex waits for the MCP helper to serve the tool list before sending a prompt. A missing acknowledgement triggers one retry with a fresh worker. ACP accepts up to 1,024 tools, 4 MiB per description and 16 MiB per catalog. CodeBuddy keeps its own limits.
+- **Continuation after tools.** The bridge handles direct calls and `call_mcp_tool` wrappers with JSON arguments. It matches freeform and integer arguments as Codex receives them, preserving the session when Codex reformats a call.
+- **Quota and capacity.** OpenCodex stops CLI retries when the log shows HTTP 429 on attempt two or a capacity error (HTTP 503) on attempt four. A 503 remains retryable. Quota messages include the reset interval when available.
+- **Account verification.** Google verification notices, API errors and executor failures appear as errors in Codex. If asked to verify, run `agy` on the proxy host, send a message, follow the verification link and retry.
+
+## Optional setup
+
+### Hand-maintained Codex model catalog
+
+When Codex integration is off and OpenCodex has no record of injecting the catalog, its stop and restore paths leave the catalog alone. This applies to all rows, including manually added Gemini models.
+
+If you use `model_catalog_json`, these fields on a Gemini row enable the corresponding tools in compatible Codex clients. Restart the Codex app server after editing the catalog.
+
+```json
+{
+  "experimental_supported_tools": [
+    "request_user_input_async",
+    "send_message_to_user_async",
+    "clock",
+    "literature_search_query",
+    "multi_agent_v2_in_code_mode"
+  ],
+  "web_search_provider": "standalone",
+  "multi_agent_version": "v1"
+}
 ```
 
-## If agy needs a proxy
+### HTTP proxy for agy
 
-OpenCodex starts `agy` with a minimal environment. If agy can only reach Google through an HTTP proxy, point `OPENCODEX_AGY_BIN` at a small wrapper in the environment where you start OpenCodex:
+OpenCodex starts `agy` with a limited environment. If the CLI needs an HTTP proxy, set `OPENCODEX_AGY_BIN` in the OpenCodex startup environment to the absolute path of an executable wrapper. Replace the example proxy URL and binary path below.
 
 ```sh
 #!/bin/sh
@@ -55,24 +86,19 @@ export HTTPS_PROXY=http://proxy.example:8080 HTTP_PROXY=http://proxy.example:808
 exec /path/to/agy "$@"
 ```
 
-## Optional: Claude's tools for the Gemini rows
+## Undo
 
-The Codex app reads each model's tools from its model catalog. If you list the Gemini models in a hand-maintained catalog (`model_catalog_json` in `~/.codex/config.toml`), copy these fields from one of your Claude rows onto the Gemini rows, then restart the Codex app server. With them, Gemini gets web search, the async question and message tools, the clock and sub-agents. Example values:
+From the checkout that supplied the installed patch, run the following commands. Restart the proxy afterward. If the dry run fails, check for other local edits before restoring the backup.
 
-```json
-"experimental_supported_tools": ["request_user_input_async", "send_message_to_user_async", "clock", "literature_search_query", "multi_agent_v2_in_code_mode"],
-"web_search_provider": "standalone",
-"multi_agent_version": "v1"
+```bash
+pkg="${OPENCODEX_PKG:-$(npm root -g)/@bitkyc08/opencodex}"
+patch_file=opencodex-2.100.11-agy-acp.patch
+patch --dry-run -R -p1 -d "$pkg" < "$patch_file" &&
+  patch -R -p1 -d "$pkg" < "$patch_file"
 ```
 
-## Known limits
+## Verification and license
 
-- **History on fresh sessions:** a fresh session carries at most ~480 KB of the chat. agy also trims long sessions on its own: one session dropped from about 486k input tokens per step to about 86k.
-- **Cost of a fresh session:** about 90k Gemini tokens for agy's own prompt and the latest messages, plus up to ~90k more for the earlier history on a long chat.
-- **Stopped turns:** after a Stop, the agy session still holds the stopped message, so Gemini sees it twice in the next turn.
-- **Orchestrator models:** they run one executor step per plan, because every Codex tool call ends agy's turn.
-- **Quota error:** Codex's message for it doesn't show when the quota resets.
+Applying this patch to the npm release of 2.100.11 reproduced all 2,866 source files from the running Linux installation byte for byte. Reversing it restored all 2,864 original files.
 
-## License
-
-The patch modifies OpenCodex, which is MIT-licensed. [LICENSE](LICENSE) is OpenCodex's license and covers this patch too.
+The session reuse design draws on Multica PR 11690. The patch follows OpenCodex's [MIT license](LICENSE).

@@ -6,7 +6,7 @@
  import { parseDataUrl } from "../image";
 -import type { AdapterEvent, OcxParsedRequest, OcxToolCall, OcxUsage } from "../../types";
 +import type { AdapterEvent, OcxMessage, OcxParsedRequest, OcxToolCall, OcxUsage } from "../../types";
- 
+
  /** Hard ceiling on a single buffered stdout line. */
  export const MAX_ACP_LINE_BYTES = 8 * 1024 * 1024;
  /** Hard ceiling on total stdout bytes consumed for one turn. */
@@ -32,7 +32,7 @@
 @@ -41,12 +52,20 @@
    };
  }
- 
+
 -export function sessionNewFrame(id: JsonRpcId, cwd: string, systemPrompt?: string, mcpServers: readonly object[] = []): Frame {
 +/** agy ignores the standard `systemPrompt` field and reads its own `_meta.antigravity.systemPrompt.append`. */
 +export function sessionNewFrame(id: JsonRpcId, cwd: string, systemPrompt?: string, mcpServers: readonly object[] = [],
@@ -43,7 +43,7 @@
 +  else if (systemPrompt) params.systemPrompt = { mode: "append", content: [{ type: "text", text: systemPrompt }] };
    return { jsonrpc: "2.0", id, method: "session/new", params };
  }
- 
+
 +/** Reattach a saved agy conversation to a new process without replaying its history. */
 +export function sessionResumeFrame(id: JsonRpcId, sessionId: string, cwd: string, mcpServers: readonly object[] = []): Frame {
 +  return { jsonrpc: "2.0", id, method: "session/resume", params: { sessionId, cwd, mcpServers } };
@@ -53,7 +53,7 @@
    return { jsonrpc: "2.0", id, method: "session/set_config_option", params: { sessionId, configId, value } };
  }
 @@ -109,14 +128,18 @@
- 
+
  /** Keep both ends of a priority block and preserve image placeholders as indivisible units. */
  function clipPromptBlock(text: string, limit: number, imagePattern?: RegExp): string {
 -  if (text.length <= limit) return text;
@@ -75,10 +75,10 @@
    const middle: string[] = [];
    for (const image of images) {
      const start = image.index;
-@@ -129,71 +152,141 @@
+@@ -129,71 +152,148 @@
    return text.slice(0, left) + cut + middle.join("") + text.slice(right);
  }
- 
+
 +/** One transcript block fenced by role, or "" for a message without text. */
 +function renderAcpMessage(message: OcxMessage, imagePattern?: RegExp): string {
 +  if (message.role === "toolResult") {
@@ -160,15 +160,23 @@
    const system = includeSystem ? acpSystemText(parsed) : "";
 -  if (system) add(fence("System", system), true);
 +  if (system) add(fence("System", system), "required");
- 
+
    // A short "go ahead" can refer to both an earlier request and the preceding proposal.
    const before = messages.slice(0, Math.max(latestUser, 0));
 +  const lastExchange = before.findLastIndex(m => m.role === "assistant" || m.role === "toolResult");
    const priorUser = before.findLastIndex(m => m.role === "user");
    const priorReply = before.findLastIndex(m => m.role === "assistant" && m.content.some(p => p.type === "text"));
    const final = messages.at(-1);
-   const pairedCall = final?.role === "toolResult" ? messages.findLastIndex(m =>
-     m.role === "assistant" && m.content.some(p => p.type === "toolCall" && p.id === final.toolCallId)) : -1;
+-  const pairedCall = final?.role === "toolResult" ? messages.findLastIndex(m =>
+-    m.role === "assistant" && m.content.some(p => p.type === "toolCall" && p.id === final.toolCallId)) : -1;
++  const activeToolResult = final?.role === "toolResult"
++    ? messages.length - 1
++    : final?.role === "developer"
++      ? messages.findLastIndex((m, idx) => idx > lastExchange && m.role === "toolResult")
++      : -1;
++  const activeToolMessage = activeToolResult >= 0 ? messages[activeToolResult] : undefined;
++  const pairedCall = activeToolMessage?.role === "toolResult" ? messages.findLastIndex(m =>
++    m.role === "assistant" && m.content.some(p => p.type === "toolCall" && p.id === activeToolMessage.toolCallId)) : -1;
 +  let pairedBlock = -1;
    for (const [index, message] of messages.entries()) {
 -    const priority = index === latestUser || index === priorUser || index === priorReply
@@ -192,7 +200,8 @@
 -    add(fence(label, text), priority);
 +    if (index === pairedCall) pairedBlock = blocks.length;
 +    const current = index > lastExchange && (message.role === "user" || message.role === "developer");
-+    const anchor = index === priorUser || index === priorReply || index === pairedCall || index === messages.length - 1;
++    const anchor = index === priorUser || index === priorReply || index === pairedCall
++      || index === activeToolResult || index === messages.length - 1;
 +    const rank: Rank = current ? "required" : anchor ? "anchor" : message.role === "toolResult" ? "old-tool" : "history";
 +    const text = renderAcpMessage(message, imagePattern);
 +    if (text) add(text, rank);
@@ -203,7 +212,7 @@
 -  if (joined.length <= MAX_ACP_PROMPT_CHARS) return joined;
 +  if (blocks.reduce((size, b) => size + b.bytes + 2, -2) <= budget)
 +    return blocks.map(b => b.text).join("\n\n");
- 
+
    // Keep the decision, approved scope, paired call and outcome in order under pressure.
    // Reserve space for both ends of each anchor (a command result often ends with its exit status).
 -  const header = "[truncated]\n";
@@ -255,9 +264,9 @@
 -  return header + blocks.flatMap((_, i) => kept.has(i) ? [kept.get(i)!] : []).join("\n\n");
 +  return notice + blocks.flatMap((_, i) => kept.has(i) ? [kept.get(i)!] : []).join("\n\n");
  }
- 
+
  export type AcpPromptBlock = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
-@@ -242,9 +335,11 @@
+@@ -242,9 +342,11 @@
      return { ...message, content };
    });
    const pattern = new RegExp(marker + "(\\d+)" + marker, "g");
@@ -271,6 +280,55 @@
    let offset = 0;
    for (const match of text.matchAll(pattern)) {
      if (match.index > offset) blocks.push({ type: "text", text: text.slice(offset, match.index) });
+@@ -284,17 +386,44 @@
+   return [];
+ }
+
++function nonNegativeCount(value: unknown): number | undefined {
++  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
++}
++
+ export function mapAcpUsage(raw: unknown): OcxUsage | undefined {
+   if (!raw || typeof raw !== "object") return undefined;
+   const u = raw as Record<string, unknown>;
+-  const input = typeof u.inputTokens === "number" && u.inputTokens >= 0 ? u.inputTokens : 0;
+-  const output = typeof u.outputTokens === "number" && u.outputTokens >= 0 ? u.outputTokens : 0;
+-  if (input === 0 && output === 0) return undefined;
+-  return { inputTokens: input, outputTokens: output };
++  const rawInput = nonNegativeCount(u.inputTokens) ?? 0;
++  const rawOutput = nonNegativeCount(u.outputTokens) ?? 0;
++  const cachedRead = nonNegativeCount(u.cachedReadTokens);
++  const cachedWrite = nonNegativeCount(u.cachedWriteTokens);
++  const thoughts = nonNegativeCount(u.thoughtTokens);
++  const rawTotal = nonNegativeCount(u.totalTokens);
++  if (rawInput === 0 && rawOutput === 0 && !cachedRead && !cachedWrite && !thoughts) return undefined;
++
++  // Canonical OcxUsage: inputTokens includes cache reads/writes (subset cachedInputTokens),
++  // and reasoningOutputTokens is a subset of outputTokens. agy reports uncached inputTokens
++  // separately from cachedReadTokens/cachedWriteTokens; reconcile against totalTokens when present.
++  const cacheTotal = (cachedRead ?? 0) + (cachedWrite ?? 0);
++  const inputAlreadyIncludesCache = cacheTotal > 0 && rawInput >= cacheTotal
++    && rawTotal !== undefined && rawInput + rawOutput === rawTotal;
++  const inputTokens = inputAlreadyIncludesCache ? rawInput : rawInput + cacheTotal;
++  const thoughtsSeparate = thoughts !== undefined && thoughts > 0
++    && (rawOutput < thoughts || (rawTotal !== undefined && inputTokens + rawOutput + thoughts === rawTotal));
++  const outputTokens = thoughtsSeparate ? rawOutput + thoughts! : rawOutput;
++
++  return {
++    inputTokens,
++    outputTokens,
++    ...(cachedRead !== undefined ? { cachedInputTokens: cachedRead, cacheReadInputTokens: cachedRead } : {}),
++    ...(cachedWrite !== undefined && cachedWrite > 0 ? { cacheCreationInputTokens: cachedWrite } : {}),
++    ...(thoughts !== undefined ? { reasoningOutputTokens: thoughts } : {}),
++  };
+ }
+
+ export type AcpFailureCode =
+   | "agy_acp_turn_limit" | "agy_acp_cancelled" | "agy_acp_protocol" | "agy_login_required"
++  | "agy_acp_tool_bridge_unavailable"
+   | "agy_acp_model_unproven" | "agy_acp_model_switched" | "agy_acp_unsupported_selection" | "agy_acp_unavailable";
+
+ export type AcpTerminal =
 --- a/src/adapters/agy-acp/adapter.ts
 +++ b/src/adapters/agy-acp/adapter.ts
 @@ -1,5 +1,5 @@
@@ -294,24 +352,32 @@
  } from "./acp";
  import {
    currentSelection, effortLabels, findSelector, matchValue, parseConfigOptions, proveModel,
-@@ -34,15 +35,50 @@
+@@ -34,15 +35,92 @@
  import { AcpTurnOutput } from "./output-redaction";
  import { stageClientTools } from "./client-tools";
  import { agyAcpPolicyRefusal } from "./policy";
 +import { WarmProcess } from "./warm-process";
 +import { continuationInput, digest, prefixDigest } from "./continuation";
 +import { createHash } from "node:crypto";
-+import { mkdir, writeFile } from "node:fs/promises";
++import { existsSync, statSync } from "node:fs";
++import { mkdir, open, stat, writeFile } from "node:fs/promises";
 +import { join } from "node:path";
 +import type { ChildProcess } from "node:child_process";
- 
+
  /** Identity only: the transport is stdio. Never fetched. */
  export const AGY_ACP_IDENTITY_URL = "https://antigravity.google/docs/cli/acp";
  export const AGY_ACP_ARGS = ["acp", "--sandbox"] as const;
- 
+
  const TURN_TIMEOUT_MS = 10 * 60 * 1000;
 +// agy answered session/resume in about 7 seconds (it refreshes its model list first).
 +const RESUME_TIMEOUT_MS = 45_000;
++// The ACP reply and the marker written after the separate MCP reply can race, especially when
++// spawning bun + mcp-server.ts under host load. Poll quickly up to 2 seconds.
++const TOOL_BRIDGE_READY_POLL_MS = 50;
++const TOOL_BRIDGE_READY_TIMEOUT_MS = 2_000;
++const TOOL_CANCEL_CLOSE_TIMEOUT_MS = 3_000;
++const LOG_POLL_MS = 250;
++const MAX_NOTICE_BUFFER_CHARS = 2048;
  const VERSION_TIMEOUT_MS = 10_000;
  const KILL_GRACE_MS = 2_000;
  const REAP_TIMEOUT_MS = 5_000;
@@ -320,59 +386,179 @@
 +// agy's own conversation state. A turn that used them can still continue in the same session, so
 +// Gemini keeps its cache and the Orchestrator keeps the execution phase it just entered.
 +const AGY_STATE_TOOLS = new Set(["exit_plan_mode", "enter_plan_mode", "update_steps", "schedule"]);
-+// agy's schedule tool arms a timer and keeps the turn open, with no output, until it fires. A Codex
-+// chat waits in its own tool calls instead, so a PreToolUse hook in the session's private workspace
-+// denies the call. agy returns the reason to Gemini as the tool result and the turn continues.
++const AGY_HOOK_DENIED_HOST_TOOLS = new Set([
++  "run_command", "read_file", "write_file", "edit_file",
++  "invoke_subagent", "define_subagent", "manage_subagents",
++  "run_workflow", "swarm", "search_web", "ask_question",
++]);
++// agy's schedule tool arms a timer and keeps the turn open until it fires, and agy's built-in host
++// tools would run directly under user settings (e.g. toolPermission=always-proceed) outside Codex's
++// sandbox and approvals. PreToolUse hooks in the session's private workspace deny both and redirect
++// Gemini to the opencodex MCP client tools so the turn continues cleanly.
 +const AGY_DENY_SCHEDULE = JSON.stringify({
 +  decision: "deny",
 +  reason: "This Codex chat cannot wake you later, so the schedule tool is disabled. To wait, use a client tool call that waits, such as a command that sleeps or polls until the work finishes, and continue the task when it returns.",
 +});
++const AGY_DENY_HOST_TOOL = JSON.stringify({
++  decision: "deny",
++  reason: "Antigravity built-in host tools are disabled in Codex chats. Use the opencodex MCP tools (for example mcp_opencodex_exec) for all project file reads, edits, commands, web search, and user questions.",
++});
 +const AGY_HOOKS = JSON.stringify({
-+  "opencodex-no-timers": {
-+    PreToolUse: [{
-+      matcher: "schedule",
-+      hooks: [{ type: "command", timeout: 10, command: `cat > /dev/null; printf '%s\\n' '${AGY_DENY_SCHEDULE}'` }],
-+    }],
++  "opencodex-guardrails": {
++    PreToolUse: [
++      {
++        matcher: "schedule",
++        hooks: [{ type: "command", timeout: 10, command: `cat > /dev/null; printf '%s\\n' '${AGY_DENY_SCHEDULE}'` }],
++      },
++      {
++        matcher: [...AGY_HOOK_DENIED_HOST_TOOLS].join("|"),
++        hooks: [{ type: "command", timeout: 10, command: `cat > /dev/null; printf '%s\\n' '${AGY_DENY_HOST_TOOL}'` }],
++      },
++    ],
 +  },
 +});
-+// agy reports a spent Google quota ("⚠ Individual quota reached. ... Resets in 2h32m42s.") and
-+// its own failures ("⚠ agent executor error: ...") as answer text and ends the turn normally.
-+// The adapter holds that text back and fails the turn, so the notice never enters the chat as
-+// Gemini's answer.
++// agy reports a spent Google quota ("⚠ Individual quota reached. ... Resets in 2h32m42s."), an
++// account Google wants verified ("⚠ Verification Required"), other Google API errors after its own
++// retries ("⚠ RESOURCE_EXHAUSTED (code 429): ...") and its own failures ("⚠ agent executor
++// error: ...") as answer text and ends the turn normally. The adapter holds that text back and
++// fails the turn, so the notice never enters the chat as Gemini's answer.
 +const AGY_QUOTA_NOTICE = /^\s*⚠ Individual quota reached\./;
-+const AGY_QUOTA_RESET = /Resets in ((?:\d+h)?(?:\d+m)?(?:\d+s)?)\./;
++const AGY_QUOTA_RESET = /Resets in (\d+h(?:\d+m)?(?:\d+s)?|\d+m(?:\d+s)?|\d+s)\./;
++const AGY_VERIFICATION_NOTICE = /^\s*⚠ Verification Required/;
++const AGY_GOOGLE_ERROR = /^\s*⚠ ([A-Z_]+) \(code (\d{3})\):/;
 +const AGY_EXECUTOR_ERROR = /^\s*⚠ agent executor error:/;
- 
++const AGY_EXECUTOR_QUOTA_ERROR = /\b(?:ResourceExhausted|RESOURCE_EXHAUSTED)\b|\bHTTP\s*429\b|\(code\s*429\)/;
++// agy retries HTTP 429 eight times (~160s) before publishing an error notice. Allow attempt 1's
++// 4s backoff for brief burst limits, then fail fast as soon as attempt 2 also gets HTTP 429.
++const AGY_LOG_QUOTA_RETRY =
++  /^[IWE]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+[A-Za-z0-9_.-]+\.go:\d+\]\s+Run: attempt (?:[2-9]|\d{2,}) failed \(.*(?:ResourceExhausted,\s*HTTP\s*429|RESOURCE_EXHAUSTED\s*\(code\s*429\))/;
++// Persistent HTTP 503 capacity loops also retry eight times (~160s). Allow attempts 1-3 for brief
++// capacity blips, then fail fast on attempt >= 4 with a retryable 503.
++const AGY_LOG_CAPACITY_RETRY =
++  /^[IWE]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+[A-Za-z0-9_.-]+\.go:\d+\]\s+Run: attempt (?:[4-9]|\d{2,}) failed \(.*(?:Unavailable,\s*HTTP\s*503|UNAVAILABLE\s*\(code\s*503\)|No capacity available)/;
++// Once a Responses stream has committed 200 headers, Codex reconnects on response.failed codes
++// outside TERMINAL_REFUSAL_CODES, and replaces insufficient_quota with generic billing copy.
++// invalid_prompt stops Codex immediately with our fixed message for failures that retrying the same
++// request cannot fix (a spent quota, a tool catalog that cannot be staged), while OpenCodex's
++// request log keeps the real HTTP status and error type.
++const TERMINAL_STREAM_CODE = "invalid_prompt";
+
  type ErrorEvent = Extract<AdapterEvent, { type: "error" }>;
- 
-@@ -74,6 +110,13 @@
+
+@@ -51,6 +129,7 @@
+   agy_acp_turn_limit: "The Antigravity CLI stopped at its turn request limit before finishing the answer.",
+   agy_acp_cancelled: "The Antigravity CLI cancelled the turn (for example after a refused permission request).",
+   agy_acp_protocol: "The Antigravity CLI ended the turn without a valid ACP answer.",
++  agy_acp_tool_bridge_unavailable: "Antigravity could not load the OpenCodex tool bridge after one retry. Retry the turn or switch to a native Codex model.",
+   agy_acp_model_unproven: "The Antigravity CLI did not confirm the selected model, so the turn was not sent.",
+   agy_acp_model_switched: "The Antigravity CLI switched away from the selected model during the turn; the turn was cancelled.",
+   agy_acp_unsupported_selection: "The Antigravity CLI did not advertise a single model selector, so a supported model cannot be selected.",
+@@ -59,6 +138,9 @@
+
+ function failure(code: AcpFailureCode, detail?: string): ErrorEvent {
+   if (code === "agy_login_required") return { type: "error", status: 401, errorType: "authentication_error", code, message: LOGIN_MESSAGE };
++  if (code === "agy_acp_tool_bridge_unavailable") {
++    return { type: "error", status: 502, errorType: "upstream_error", code, message: FAILURE_MESSAGES[code], retryable: false };
++  }
+   const status = code === "agy_acp_unavailable" ? 503 : 502;
+   const message = detail ? `${FAILURE_MESSAGES[code]} (${detail})` : FAILURE_MESSAGES[code];
+   return { type: "error", status, errorType: status === 503 ? "api_error" : "upstream_error", code, message };
+@@ -74,6 +156,50 @@
    return { type: "error", status: 400, errorType: "invalid_request_error", code, message };
  }
- 
+
 +function quotaReached(reset: string): ErrorEvent {
 +  return {
-+    type: "error", status: 429, errorType: "insufficient_quota", code: "insufficient_quota", retryable: false,
-+    message: `The Antigravity CLI account reached its Gemini quota.${reset ? ` It resets in ${reset}.` : ""}`,
++    type: "error", status: 429, errorType: "insufficient_quota", code: TERMINAL_STREAM_CODE, retryable: false,
++    message: `The Antigravity CLI account reached its Gemini quota.${reset ? ` It resets in ${reset}.` : ""} `
++      + "Switch models or wait for the quota reset before retrying.",
 +  };
++}
++
++function quotaExhausted(): ErrorEvent {
++  return {
++    type: "error", status: 429, errorType: "insufficient_quota", code: TERMINAL_STREAM_CODE, retryable: false,
++    message: "Google rejected the Antigravity CLI request with HTTP 429 (Gemini quota or rate limit exhausted). "
++      + "Switch models, run /compact on large chats, or wait before retrying.",
++  };
++}
++
++function capacityExhausted(): ErrorEvent {
++  return {
++    type: "error", status: 503, errorType: "upstream_error", code: "agy_acp_unavailable", retryable: true,
++    message: "Google rejected the Antigravity CLI request with HTTP 503 (model temporarily at capacity). "
++      + "Retry shortly or switch models.",
++  };
++}
++
++/** The failure for a notice agy wrote as answer text, or undefined for ordinary text. */
++function agyNoticeError(text: string): ErrorEvent | undefined {
++  if (AGY_QUOTA_NOTICE.test(text)) return quotaReached(AGY_QUOTA_RESET.exec(text)?.[1] ?? "");
++  if (AGY_VERIFICATION_NOTICE.test(text)) {
++    return {
++      type: "error", status: 403, errorType: "permission_error", code: "agy_account_verification_required", retryable: false,
++      message: "Google requires the Antigravity CLI account to be verified. Run `agy`, send any message, open its "
++        + "\"Verify your account\" link in a browser signed in to that account, then retry.",
++    };
++  }
++  if (AGY_EXECUTOR_ERROR.test(text)) {
++    if (AGY_EXECUTOR_QUOTA_ERROR.test(text)) return quotaExhausted();
++    return failure("agy_acp_protocol", "agent executor error");
++  }
++  const google = AGY_GOOGLE_ERROR.exec(text);
++  if (google?.[2] === "429") return quotaExhausted();
++  if (google) return failure("agy_acp_protocol", `Google ${google[1]}, code ${google[2]}`);
++  return undefined;
 +}
 +
  export interface AgyAcpDeps {
    spawn?: AgyAcpSpawn;
    resolveBinary?: () => string | undefined;
-@@ -218,9 +261,11 @@
+@@ -82,6 +208,10 @@
+   clientVersion?: string;
+   turnTimeoutMs?: number;
+   reap?: (child: AgyAcpChild) => Promise<void>;
++  watchLogFile?: boolean;
++  logPollMs?: number;
++  bridgeReadyPollMs?: number;
++  bridgeReadyTimeoutMs?: number;
+ }
+
+ /** Run `agy --version` with no shell, a scoped env, a private cwd, bounded output and a timeout. */
+@@ -169,6 +299,9 @@
+   const probeVersion = deps.probeVersion ?? ((binary, signal) =>
+     probeAgyVersion(binary, target => runVersion(target, makeWorkspace, spawnChild, cleanup, signal)));
+   const turnTimeoutMs = deps.turnTimeoutMs ?? TURN_TIMEOUT_MS;
++  const logPollMs = deps.logPollMs ?? LOG_POLL_MS;
++  const bridgeReadyPollMs = deps.bridgeReadyPollMs ?? TOOL_BRIDGE_READY_POLL_MS;
++  const bridgeReadyTimeoutMs = deps.bridgeReadyTimeoutMs ?? TOOL_BRIDGE_READY_TIMEOUT_MS;
+
+   return {
+     name: "agy-acp",
+@@ -218,12 +351,18 @@
        }
- 
+
        try {
+-        let tools: Awaited<ReturnType<typeof stageClientTools>>;
 +        const scope = parsed._agyWorkerScope;
 +        const canReuse = scope && !deps.spawn && SESSION_MODELS.has(requested) && process.platform === "linux";
-         let tools: Awaited<ReturnType<typeof stageClientTools>>;
++        let tools: ReturnType<typeof stageClientTools>;
          try {
 -          tools = await stageClientTools(parsed, workspace.tmp);
-+          tools = await stageClientTools(parsed, canReuse ? undefined : workspace.tmp);
-         } catch {
+-        } catch {
++          tools = stageClientTools(parsed);
++        } catch (error) {
            await cleanup(workspace);
-           emit(invalidRequest("agy_acp_tool_catalog", "The client tool catalog could not be prepared."));
-@@ -243,7 +288,10 @@
+-          emit(invalidRequest("agy_acp_tool_catalog", "The client tool catalog could not be prepared."));
++          const reason = error instanceof Error ? error.message : "unknown error";
++          emit({
++            type: "error", status: 400, errorType: "invalid_request_error", code: TERMINAL_STREAM_CODE, retryable: false,
++            message: `The client tool catalog could not be prepared for the Antigravity CLI: ${reason}`,
++          });
+           return;
+         }
+         const executable = readAgyExecutable(binary);
+@@ -243,7 +382,10 @@
              return;
            }
          }
@@ -384,12 +570,14 @@
        } catch (error) {
          if (!(error instanceof AgyAcpCleanupError)) throw error;
          emit({ type: "error", status: 502, errorType: "upstream_error", code: "agy_acp_protocol", message: error.message });
-@@ -253,25 +301,70 @@
- 
+@@ -252,26 +394,86 @@
+   };
+
    async function driveTurn(turn: {
-     tools: Awaited<ReturnType<typeof stageClientTools>>; binary: string; workspace: TurnWorkspace; parsed: OcxParsedRequest; incoming: IncomingMeta;
+-    tools: Awaited<ReturnType<typeof stageClientTools>>; binary: string; workspace: TurnWorkspace; parsed: OcxParsedRequest; incoming: IncomingMeta;
 -    emit: (event: AdapterEvent) => void; requested: string; thoughtWanted: readonly string[] | undefined;
 -  }): Promise<void> {
++    tools: ReturnType<typeof stageClientTools>; binary: string; workspace: TurnWorkspace; parsed: OcxParsedRequest; incoming: IncomingMeta;
 +    emit: (event: AdapterEvent) => void; requested: string; thoughtWanted: readonly string[] | undefined; warmKey?: string; identity: string;
 +  }, allowReuse = true): Promise<void> {
      const { tools, workspace, parsed, incoming, emit, requested, thoughtWanted } = turn;
@@ -400,14 +588,17 @@
 +    const saved = claimed?.session ?? resumable;
 +    const suffix = saved && continuationInput(saved, parsed);
 +    if (claimed && !suffix) {
-+      try { await claimed.dispose(); } catch (error) { await workspace.remove(); throw error; }
++      const stale = claimed;
 +      claimed = undefined;
++      void stale.dispose().catch(() => console.warn("ACP stale worker cleanup failed"));
 +    }
 +    if (claimed) claimed.session = undefined;
 +    const resuming = !claimed && !!resumable && !!suffix;
 +    let warm = claimed;
 +    let retryCold = false;
 +    let newRoot: TurnWorkspace | undefined;
++    let spawnedLogFile: string | undefined;
++    let bridge: Awaited<ReturnType<typeof tools.stageServers>> = { servers: [] };
      try {
 -      child = spawnChild(turn.binary, [...AGY_ACP_ARGS], { cwd: workspace.dir, env: childEnv(workspace) });
 +      if (warm) child = warm.child;
@@ -417,7 +608,7 @@
 +        // agy retains MCP registrations across sessions and disambiguates different
 +        // launch arguments with a new server name. Keep the exact registration for
 +        // this worker's catalog. A changed catalog gets its own worker.
-+        const toolServers = newRoot ? await tools.stageServers(newRoot.tmp) : tools.servers;
++        bridge = await tools.stageServers(root.tmp);
 +        const sessionDir = newRoot ? join(newRoot.dir, "session") : workspace.dir;
 +        if (newRoot) await mkdir(sessionDir, { mode: 0o700 });
 +        // agy runs hooks with sh on POSIX and cmd on Windows. The hook command needs sh.
@@ -431,9 +622,14 @@
 +          await workspace.remove();
 +          return;
 +        }
-+        child = spawnChild(turn.binary, [...AGY_ACP_ARGS], { cwd: root.dir, env: childEnv(root) });
++        const useLogFile = deps.watchLogFile ?? !deps.spawn;
++        spawnedLogFile = useLogFile ? join(root.tmp, "acp.log") : undefined;
++        const spawnArgs = spawnedLogFile ? [...AGY_ACP_ARGS, "--log-file", spawnedLogFile] : [...AGY_ACP_ARGS];
++        child = spawnChild(turn.binary, spawnArgs, { cwd: root.dir, env: childEnv(root) });
 +        // Warm reuse is enabled only for the real Node child, never an injected test process.
-+        if (newRoot && turn.warmKey) warm = new WarmProcess(turn.warmKey, child as ChildProcess, newRoot, reap, toolServers, sessionDir);
++        if (newRoot && turn.warmKey) {
++          warm = new WarmProcess(turn.warmKey, child as ChildProcess, newRoot, reap, bridge.servers, sessionDir, spawnedLogFile);
++        }
 +      }
      } catch {
 +      await newRoot?.remove();
@@ -441,8 +637,9 @@
        emit(failure("agy_acp_unavailable", AGY_INSTALL_HINT));
        return;
      }
- 
+
 -    type Pending = "initialize" | "session/new" | "set_model" | "set_thought" | "prompt";
++    const turnLogFile = warm ? warm.logFile : spawnedLogFile;
 +    type Pending = "initialize" | "session/new" | "session/resume" | "set_model" | "set_thought" | "prompt" | "session/close";
      const outstanding = new Map<JsonRpcId, Pending>();
 -    let nextId = 1;
@@ -450,6 +647,12 @@
 +    let closingResult: Extract<AdapterEvent, { type: "done" }> | undefined;
 +    let closeTimer: ReturnType<typeof setTimeout> | undefined;
 +    let resumeTimer: ReturnType<typeof setTimeout> | undefined;
++    let bridgeReadyTimer: ReturnType<typeof setTimeout> | undefined;
++    let logWatchTimer: ReturnType<typeof setInterval> | undefined;
++    const stopQuotaLogWatch = (): void => {
++      clearInterval(logWatchTimer);
++      logWatchTimer = undefined;
++    };
      let settled = false;
      let spawnFailed = false;
      let sessionId: string | undefined;
@@ -460,15 +663,16 @@
      let allowsImage = false;
      let state: AcpConfigOption[] = [];
      let target: AcpSelectValue | undefined;
-@@ -279,6 +372,7 @@
+@@ -279,6 +481,8 @@
      let modelSetterPending = false;
      let prompting = false;
      let usage: OcxUsage | undefined;
 +    let agyNotice: ErrorEvent | undefined;
++    let agyNoticeText = "";
      let pendingTool: ReturnType<typeof tools.capture>;
      let pendingToolSettleScheduled = false;
      const permissionCancelledCalls = new Set<string>();
-@@ -291,6 +385,14 @@
+@@ -291,6 +495,14 @@
      let buffer = "";
      let totalBytes = 0;
      const output = new AcpTurnOutput(emitOutput);
@@ -483,9 +687,9 @@
      let resolveTurn!: () => void;
      let rejectTurn!: (error: unknown) => void;
      const finished = new Promise<void>((resolve, reject) => { resolveTurn = resolve; rejectTurn = reject; });
-@@ -311,16 +413,51 @@
+@@ -311,16 +523,57 @@
      };
- 
+
      /** Settle once: reap the child before publishing the terminal event. */
 -    function finish(terminal: AdapterEvent | undefined, aborted = false, refusal?: { error: unknown }): void {
 +    function finish(terminal: AdapterEvent | undefined, aborted = false, refusal?: { error: unknown }, closed = false): void {
@@ -497,7 +701,8 @@
 +          && !aborted && !refusal && !incoming.abortSignal?.aborted) {
 +        closingResult = terminal;
 +        prompting = false;
-+        closeTimer = setTimeout(() => finish(closingResult), 1500);
++        stopQuotaLogWatch();
++        closeTimer = setTimeout(() => finish(closingResult), TOOL_CANCEL_CLOSE_TIMEOUT_MS);
 +        if (terminal.stopReason === "tool_use" && [...outstanding.values()].includes("prompt")) {
 +          send(sessionCancelFrame(sessionId));
 +        } else parkSession();
@@ -513,8 +718,12 @@
 +      clearTimeout(closeTimer);
        clearTimeout(turnTimer);
 +      clearTimeout(resumeTimer);
++      clearTimeout(bridgeReadyTimer);
++      stopQuotaLogWatch();
        incoming.abortSignal?.removeEventListener("abort", onAbort);
 -      const reaped = cleanup(workspace, spawnFailed ? undefined : child).catch(error => {
+-        // The reaper warns and retains the workspace. Keep an existing dispatch refusal.
+-        if (!refusal || !(error instanceof AgyAcpCleanupError)) throw error;
 +      if (warm) {
 +        warm.child.off("error", onError);
 +        warm.child.off("close", onClose);
@@ -526,19 +735,22 @@
 +        if (!warm) return cleanup(workspace, spawnFailed ? undefined : child);
 +        if (closed && !aborted && !outstanding.size && (!buffer || warm.acceptIdleChunk(buffer))) return warm.release(workspace);
 +        await warm.dispose();
-+        if (!retryCold) await workspace.remove();
++        await workspace.remove();
 +      }
 +      const teardown = releaseTransport();
 +      const reaped = teardown.catch(error => {
-         // The reaper warns and retains the workspace. Keep an existing dispatch refusal.
-         if (!refusal || !(error instanceof AgyAcpCleanupError)) throw error;
++        // The reaper already logged its warning and retained the workspace. Preserve any decided
++        // terminal outcome (done, 429 quota, 403 verification, protocol error, abort, retry, or
++        // dispatch refusal) instead of replacing it with a retryable 502.
++        if ((refusal || terminal || aborted || retryCold) && error instanceof AgyAcpCleanupError) return;
++        throw error;
        });
 -      try { stdout?.destroy(); } catch { /* already closed */ }
 +      if (!warm) try { stdout?.destroy(); } catch { /* already closed */ }
        void reaped.finally(() => {
          if (!aborted && !incoming.abortSignal?.aborted && terminal) {
            output.flush();
-@@ -330,7 +467,7 @@
+@@ -330,7 +583,7 @@
            if (terminal.type === "done" && terminal.stopReason === "tool_use") {
              for (const event of pendingTool?.events ?? []) emit(event);
            }
@@ -547,10 +759,10 @@
          }
          if (refusal) rejectTurn(refusal.error);
          else resolveTurn();
-@@ -338,8 +475,19 @@
+@@ -338,8 +591,19 @@
      }
      const fail = (code: AcpFailureCode, detail?: string): void => finish(failure(code, detail));
- 
+
 +    // Codex sizes the chat, and decides when to compact it, from the usage on each response. agy
 +    // reports usage only when its own turn ends, and only for its own session, so every answer
 +    // carries the estimated size of the Codex history it answered.
@@ -566,8 +778,67 @@
 +      if (type === "text_delta") hasText = true;
        emit(type === "text_delta" ? { type, text } : { type, thinking: text });
      }
- 
-@@ -400,7 +548,11 @@
+
+@@ -395,12 +659,70 @@
+       return false;
+     }
+
++    function startQuotaLogWatch(): void {
++      if (!turnLogFile || logWatchTimer) return;
++      let logOffset = 0;
++      try { logOffset = statSync(turnLogFile).size; } catch { logOffset = 0; }
++      let logCarry = "";
++      let logReading = false;
++      const pollLog = async (): Promise<void> => {
++        if (logReading || settled || !prompting || closingResult || pendingTool) return;
++        logReading = true;
++        let fh: Awaited<ReturnType<typeof open>> | undefined;
++        try {
++          const st = await stat(turnLogFile);
++          if (st.size < logOffset) {
++            logOffset = 0;
++            logCarry = "";
++          }
++          if (st.size <= logOffset) return;
++          fh = await open(turnLogFile, "r");
++          let remaining = Math.min(st.size - logOffset, 256 * 1024);
++          const buf = Buffer.allocUnsafe(Math.min(remaining, 64 * 1024));
++          while (remaining > 0 && !settled && prompting && !closingResult && !pendingTool) {
++            const chunkLen = Math.min(remaining, buf.length);
++            const { bytesRead } = await fh.read(buf, 0, chunkLen, logOffset);
++            if (bytesRead <= 0) break;
++            logOffset += bytesRead;
++            remaining -= bytesRead;
++            const combined = logCarry + buf.toString("utf8", 0, bytesRead);
++            const lines = combined.split("\n");
++            const remainder = lines.pop() ?? "";
++            logCarry = remainder.length <= 16 * 1024 ? remainder : remainder.slice(-16 * 1024);
++            for (const line of lines) {
++              if (AGY_LOG_QUOTA_RETRY.test(line)) {
++                if (sessionId) send(sessionCancelFrame(sessionId));
++                finish(quotaExhausted());
++                return;
++              }
++              if (AGY_LOG_CAPACITY_RETRY.test(line)) {
++                if (sessionId) send(sessionCancelFrame(sessionId));
++                finish(capacityExhausted());
++                return;
++              }
++            }
++          }
++        } catch {
++          /* log file not created yet or workspace closing */
++        } finally {
++          await fh?.close().catch(() => {});
++          logReading = false;
++        }
++      };
++      logWatchTimer = setInterval(() => { void pollLog(); }, logPollMs);
++      logWatchTimer.unref?.();
++    }
++
+     function sendPrompt(): void {
+       if (settled) return;
        if (!checkSelectedModel() || !checkSelectedThinking()) return;
        const refuse = (error: unknown): void => finish(undefined, false, { error });
        try {
@@ -580,7 +851,15 @@
          if (!allowsImage && prompt.some(block => block.type === "image")) {
            return finish(invalidRequest("unsupported_input_modality", "This ACP session did not advertise image input."));
          }
-@@ -433,12 +585,41 @@
+@@ -423,6 +745,7 @@
+             incoming.beforePhysicalSend?.();
+             if (permit && !permit.use()) return refuse(new SendBudgetExhaustedError());
+             prompting = true;
++            startQuotaLogWatch();
+             incoming.onPhysicalSend?.({ ordinal: 1 });
+             outstanding.set(promptId, "prompt");
+             stdin.write(promptLine);
+@@ -433,12 +756,41 @@
          const sending = permit?.execute ? permit.execute(dispatch) : dispatch();
          void sending.catch(refuse).finally(() => permit?.release());
        } catch (error) {
@@ -589,7 +868,7 @@
          refuse(error);
        }
      }
- 
+
 +    function parkSession(): void {
 +      output.flush();
 +      const textHash = safeText.digest("hex");
@@ -622,7 +901,7 @@
        if (error) {
          if (error.code === ACP_AUTH_REQUIRED) return fail("agy_login_required");
          const code = typeof error.code === "number" && Number.isSafeInteger(error.code) ? error.code : undefined;
-@@ -447,15 +628,40 @@
+@@ -447,34 +799,61 @@
        const r = result && typeof result === "object" ? result as Record<string, unknown> : {};
        if (kind === "initialize") {
          if (r.protocolVersion !== 1) return fail("agy_acp_protocol", "initialize: unsupported protocol version");
@@ -659,7 +938,7 @@
 +        systemOnSession = !!system && (antigravitySystemPrompt
 +          || (!!caps?.sessionCapabilities?.systemPrompt && typeof caps.sessionCapabilities.systemPrompt === "object"));
 +        request("session/new", id => sessionNewFrame(id, warm?.sessionDir ?? workspace.dir, systemOnSession ? system : undefined,
-+          warm?.toolServers ?? tools.servers, antigravitySystemPrompt));
++          warm?.toolServers ?? bridge.servers, antigravitySystemPrompt));
          return;
        }
 -      if (kind === "session/new") {
@@ -667,9 +946,74 @@
 +      if (kind === "session/new" || kind === "session/resume") {
 +        if (typeof r.sessionId !== "string" || !r.sessionId) return fail("agy_acp_protocol", `${kind}: no session`);
          sessionId = r.sessionId;
-         const initialState = parseConfigOptions(r.configOptions);
-         if (!initialState) return fail("agy_acp_unsupported_selection");
-@@ -489,6 +695,7 @@
+-        const initialState = parseConfigOptions(r.configOptions);
+-        if (!initialState) return fail("agy_acp_unsupported_selection");
+-        state = initialState;
+-        const proof = proveModel(state, "initial", requested);
+-        if (!proof.ok) {
+-          if (proof.reason === "no_selector" || proof.reason === "ambiguous_selector") return fail("agy_acp_unsupported_selection");
+-          if (proof.reason === "requested_not_offered" || proof.reason === "requested_ambiguous") {
+-            return finish(invalidRequest("agy_acp_model_not_offered", "The requested model is not offered by this Antigravity CLI."));
+-          }
+-          return fail("agy_acp_model_unproven");
+-        }
+-        target = proof.target;
+-        if (currentSelection(proof.selector)?.value !== target!.value) {
+-          modelSetterPending = true;
+-          request("set_model", id => setConfigOptionFrame(id, sessionId!, proof.selector.id, target!.value));
++        const readyFile = bridge.readyFile;
++        if (readyFile && !existsSync(readyFile)) {
++          const deadline = Date.now() + bridgeReadyTimeoutMs;
++          const waitBridgeReady = (): void => {
++            if (settled) return;
++            if (existsSync(readyFile)) return selectInitialModel(r.configOptions);
++            if (Date.now() < deadline) {
++              bridgeReadyTimer = setTimeout(waitBridgeReady, bridgeReadyPollMs);
++              return;
++            }
++            if (retryFreshWorker()) {
++              console.warn("Antigravity ACP did not discover the OpenCodex tool bridge; retrying with a fresh worker.");
++              return;
++            }
++            fail("agy_acp_tool_bridge_unavailable");
++          };
++          bridgeReadyTimer = setTimeout(waitBridgeReady, bridgeReadyPollMs);
+           return;
+         }
+-        return afterModelSelected();
++        return selectInitialModel(r.configOptions);
+       }
+       if (kind === "set_model") {
+         modelSetterPending = false;
+@@ -486,9 +865,35 @@
+         return sendPrompt();
+       }
+       // prompt
++      handlePromptReply(r);
++    }
++
++    function selectInitialModel(configOptions: unknown): void {
++      const initialState = parseConfigOptions(configOptions);
++      if (!initialState) return fail("agy_acp_unsupported_selection");
++      state = initialState;
++      const proof = proveModel(state, "initial", requested);
++      if (!proof.ok) {
++        if (proof.reason === "no_selector" || proof.reason === "ambiguous_selector") return fail("agy_acp_unsupported_selection");
++        if (proof.reason === "requested_not_offered" || proof.reason === "requested_ambiguous") {
++          return finish(invalidRequest("agy_acp_model_not_offered", "The requested model is not offered by this Antigravity CLI."));
++        }
++        return fail("agy_acp_model_unproven");
++      }
++      target = proof.target;
++      if (currentSelection(proof.selector)?.value !== target!.value) {
++        modelSetterPending = true;
++        request("set_model", id => setConfigOptionFrame(id, sessionId!, proof.selector.id, target!.value));
++        return;
++      }
++      return afterModelSelected();
++    }
++
++    function handlePromptReply(r: Record<string, unknown>): void {
        usage = mapAcpUsage(r.usage) ?? usage;
        const terminal = acpTerminal(r.stopReason, incoming.abortSignal?.aborted === true);
        if (terminal.kind === "aborted") return finish(undefined, true);
@@ -677,7 +1021,7 @@
        if (terminal.kind === "error") {
          // agy can acknowledge our cancelled permission in the same read as its captured call.
          if (terminal.code === "agy_acp_cancelled" && pendingTool && permissionCancelledCalls.has(pendingTool.id)) {
-@@ -546,7 +753,10 @@
+@@ -546,7 +951,10 @@
        if (permission && (!pendingTool || pendingTool.id === captured.id)) {
          permissionCancelledCalls.add(captured.id);
        }
@@ -689,7 +1033,7 @@
        pendingTool = captured;
        schedulePendingToolSettle();
        return true;
-@@ -559,6 +769,9 @@
+@@ -559,6 +967,9 @@
          const params = frame.params as { sessionId?: unknown; toolCall?: unknown } | undefined;
          send(frame.method === "session/request_permission" ? permissionCancelledFrame(frame.id) : methodNotFoundFrame(frame.id));
          if (frame.method === "session/request_permission" && sessionId && params?.sessionId === sessionId) {
@@ -699,7 +1043,7 @@
            captureClientCall(params.toolCall, true);
          }
          return;
-@@ -580,15 +793,33 @@
+@@ -580,15 +991,43 @@
          if (prompting) emit({ type: "heartbeat" });
          return;
        }
@@ -713,7 +1057,10 @@
 +      }
 +      if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
 +        if (typeof update.toolCallId !== "string") reusable = false;
-+        else if (AGY_STATE_TOOLS.has(String(update.name))) stateToolCalls.add(update.toolCallId);
++        else if (AGY_STATE_TOOLS.has(String(update.name))
++          || (process.platform !== "win32" && AGY_HOOK_DENIED_HOST_TOOLS.has(String(update.name)))) {
++          stateToolCalls.add(update.toolCallId);
++        }
 +        else if (!stateToolCalls.has(update.toolCallId)) observedCalls.add(update.toolCallId);
 +        if (captureClientCall(update)) return;
 +      }
@@ -724,29 +1071,39 @@
          }
 -        if (!output.push(event.type, event.type === "text_delta" ? event.text : event.thinking)) emit({ type: "heartbeat" });
 +        const chunk = event.type === "text_delta" ? event.text : event.thinking;
-+        if (event.type === "text_delta" && AGY_QUOTA_NOTICE.test(chunk)) {
-+          agyNotice = quotaReached(AGY_QUOTA_RESET.exec(chunk)?.[1] ?? "");
-+          continue;
-+        }
-+        if (event.type === "text_delta" && AGY_EXECUTOR_ERROR.test(chunk)) {
-+          agyNotice = failure("agy_acp_protocol", "agent executor error");
-+          continue;
++        if (event.type === "text_delta") {
++          if (agyNotice) {
++            if (agyNoticeText.length < MAX_NOTICE_BUFFER_CHARS) {
++              agyNoticeText = (agyNoticeText + chunk).slice(0, MAX_NOTICE_BUFFER_CHARS);
++              agyNotice = agyNoticeError(agyNoticeText) ?? agyNotice;
++            }
++            continue;
++          }
++          const notice = agyNoticeError(chunk);
++          if (notice) {
++            agyNoticeText = chunk.slice(0, MAX_NOTICE_BUFFER_CHARS);
++            agyNotice = notice;
++            continue;
++          }
 +        }
 +        (event.type === "text_delta" ? rawText : rawThought).update(chunk);
 +        if (!output.push(event.type, chunk)) emit({ type: "heartbeat" });
        }
      }
- 
-@@ -607,24 +838,30 @@
+
+@@ -607,24 +1046,33 @@
      }
- 
+
      incoming.abortSignal?.addEventListener("abort", onAbort, { once: true });
 -    child.on("error", (error: NodeJS.ErrnoException) => {
 +    // A parked worker can die between checkout and session/new, and a saved session can fail to
 +    // resume. Both start over cold. Once a prompt has entered its send budget it must never be
 +    // replayed by this adapter.
 +    function retryClosedWorker(): boolean {
-+      if (!(claimed || resuming) || prompting || closingResult || settled || incoming.abortSignal?.aborted) return false;
++      return !!(claimed || resuming) && retryFreshWorker();
++    }
++    function retryFreshWorker(): boolean {
++      if (!allowReuse || prompting || closingResult || settled || incoming.abortSignal?.aborted) return false;
 +      retryCold = true;
 +      finish(undefined);
 +      return true;
@@ -778,7 +1135,7 @@
        if (settled) return;
        totalBytes += Buffer.byteLength(chunk, "utf8");
        if (totalBytes > MAX_ACP_TOTAL_BYTES) return fail("agy_acp_protocol", "output over the turn limit");
-@@ -637,16 +874,32 @@
+@@ -637,16 +1085,38 @@
          if (settled) return;
        }
        if (Buffer.byteLength(buffer, "utf8") > MAX_ACP_LINE_BYTES) fail("agy_acp_protocol", "frame over the line limit");
@@ -803,76 +1160,205 @@
 +    stdout.setEncoding("utf8");
 +    stdout.on("data", onData);
 +    stdout.on("end", onEnd);
- 
+
      if (incoming.abortSignal?.aborted) onAbort();
 +    else if (warm?.initialized) onReply("initialize", warm.initialized, undefined);
      else request("initialize", id => initializeFrame(id, deps.clientVersion ?? process.env.OPENCODEX_VERSION ?? "0.0.0"));
      await finished;
-+    if (retryCold) {
-+      if (incoming.abortSignal?.aborted) await workspace.remove();
-+      else await driveTurn(turn, false);
++    if (retryCold && !incoming.abortSignal?.aborted) {
++      let retryWorkspace: TurnWorkspace;
++      try {
++        retryWorkspace = await makeWorkspace();
++      } catch {
++        emit(failure("agy_acp_unavailable", "the retry workspace could not be created"));
++        return;
++      }
++      await driveTurn({ ...turn, workspace: retryWorkspace }, false);
 +    }
    }
  }
 --- a/src/adapters/agy-acp/client-tools.ts
 +++ b/src/adapters/agy-acp/client-tools.ts
-@@ -1,27 +1,32 @@
+@@ -1,51 +1,166 @@
  import { writeFile } from "node:fs/promises";
  import { join } from "node:path";
  import { fileURLToPath } from "node:url";
 -import { randomUUID } from "node:crypto";
+-import type { AdapterEvent, OcxParsedRequest } from "../../types";
+-import { buildCodeBuddyToolBridge, CODEBUDDY_MCP_TOOL_PREFIX, CODEBUDDY_MCP_SERVER_NAME } from "../codebuddy/tool-bridge";
 +import { createHash, randomUUID } from "node:crypto";
 +import { argumentsDigest, type DeliveredCall } from "./continuation";
 +import { MAX_ACP_TOOL_RESULT_BYTES } from "./acp";
- import type { AdapterEvent, OcxParsedRequest } from "../../types";
- import { buildCodeBuddyToolBridge, CODEBUDDY_MCP_TOOL_PREFIX, CODEBUDDY_MCP_SERVER_NAME } from "../codebuddy/tool-bridge";
++import {
++  NAMESPACED_BARE_ALIAS_EXCLUDED_NAMES, namespacedToolName, type AdapterEvent, type OcxParsedRequest, type OcxTool,
++} from "../../types";
++import { coerceIntegerToolArguments } from "../../lib/tool-argument-integers";
++import { repairFreeformToolInput } from "../../responses/apply-patch-envelope";
++import { compileCodeModeHelperInput, resolveCodeModeHelperName } from "../../responses/code-mode-helper-compat";
++import {
++  AGY_ACP_LIMITS_FLAG, AGY_ACP_TOOL_LIMITS, buildCodeBuddyToolBridge, CODEBUDDY_MCP_TOOL_PREFIX, CODEBUDDY_MCP_SERVER_NAME,
++} from "../codebuddy/tool-bridge";
  import { codeBuddyMcpInvocation } from "../coding-agent/turn";
- 
+
++/**
++ * Compute the argument object Codex will echo back for this captured call.
++ *
++ * Freeform (custom) tools are unwrapped and repaired by the Responses bridge before delivery and
++ * re-parsed as { input: string } on the next turn. Ordinary function tools have integral floats
++ * and bare integer strings coerced against their declared schema. Hashing the post-bridge shape
++ * keeps warm-session continuation intact when Gemini uses a fallback key (e.g. {"code": ...} for
++ * exec), a fenced body, or an integral-type representation the bridge repairs.
++ */
++function canonicalDeliveredArgs(
++  args: Record<string, unknown>,
++  argsJson: string,
++  declared: OcxTool | undefined,
++  declaredToolNames: ReadonlySet<string>,
++  parameterSchema: Record<string, unknown> | undefined,
++): Record<string, unknown> {
++  if (!declared || declared.toolSearch) return args;
++  if (declared.freeform) {
++    const helper = resolveCodeModeHelperName(undefined, declared.name, argsJson, declared.namespace, declaredToolNames);
++    const input = helper
++      ? compileCodeModeHelperInput(argsJson, helper, declared.name)
++      : repairFreeformToolInput(argsJson, declared.name, declared.namespace);
++    return { input };
++  }
++  const coercedJson = coerceIntegerToolArguments(
++    argsJson,
++    parameterSchema,
++    declared.namespace === undefined ? declared.name : undefined,
++  );
++  if (coercedJson === argsJson) return args;
++  try {
++    const coerced: unknown = JSON.parse(coercedJson);
++    if (coerced && typeof coerced === "object" && !Array.isArray(coerced)) {
++      return coerced as Record<string, unknown>;
++    }
++  } catch {
++    // Keep the raw arguments when coerced text is not a JSON object.
++  }
++  return args;
++}
++
  // Adapt the capture-only MCP transport from OpenCodex PR 8776. The client
  // executes the resulting structured call with its regular sandbox and approvals.
 -export async function stageClientTools(parsed: OcxParsedRequest, tmp: string) {
-+export async function stageClientTools(parsed: OcxParsedRequest, tmp?: string) {
-   const bridge = buildCodeBuddyToolBridge(parsed);
-   const names = new Map(bridge.tools.map(tool => [
-     `mcp_${CODEBUDDY_MCP_SERVER_NAME}_${tool.name}`,
-     { wire: bridge.emittedNameMap.get(CODEBUDDY_MCP_TOOL_PREFIX + tool.name)!, schema: tool.inputSchema },
-   ]));
+-  const bridge = buildCodeBuddyToolBridge(parsed);
+-  const names = new Map(bridge.tools.map(tool => [
+-    `mcp_${CODEBUDDY_MCP_SERVER_NAME}_${tool.name}`,
+-    { wire: bridge.emittedNameMap.get(CODEBUDDY_MCP_TOOL_PREFIX + tool.name)!, schema: tool.inputSchema },
+-  ]));
 -  const servers = [];
 -  if (names.size) {
 -    const catalog = join(tmp, "client-tools.json");
 -    await writeFile(catalog, JSON.stringify(bridge.tools), { mode: 0o600, flag: "wx" });
++export function stageClientTools(parsed: OcxParsedRequest) {
++  const bridge = buildCodeBuddyToolBridge(parsed, AGY_ACP_TOOL_LIMITS);
++  const allTools = parsed.context.tools ?? [];
++  const declaredTools = new Map<string, OcxTool>();
++  const declaredToolNames = new Set<string>();
++  const bareNameCounts = new Map<string, number>();
++  for (const tool of allTools) {
++    if (!tool || typeof tool !== "object" || typeof tool.name !== "string") continue;
++    const wire = namespacedToolName(tool.namespace, tool.name);
++    declaredTools.set(wire, tool);
++    declaredToolNames.add(wire);
++    bareNameCounts.set(tool.name, (bareNameCounts.get(tool.name) ?? 0) + 1);
++  }
++  const parameterSchemaFor = (declared: OcxTool | undefined): Record<string, unknown> | undefined => {
++    if (!declared || !declared.parameters || typeof declared.parameters !== "object") return undefined;
++    if (declared.namespace === undefined) return declared.parameters;
++    if (bareNameCounts.get(declared.name) === 1 && !NAMESPACED_BARE_ALIAS_EXCLUDED_NAMES.has(declared.name)) {
++      return declared.parameters;
++    }
++    return undefined;
++  };
++  const names = new Map(bridge.tools.map(tool => {
++    const wire = bridge.emittedNameMap.get(CODEBUDDY_MCP_TOOL_PREFIX + tool.name)!;
++    return [
++      `mcp_${CODEBUDDY_MCP_SERVER_NAME}_${tool.name}`,
++      { wire, schema: tool.inputSchema, declared: declaredTools.get(wire) },
++    ];
++  }));
 +  const serialized = JSON.stringify(bridge.tools);
 +  const catalogKey = createHash("sha256").update(serialized).update(JSON.stringify([...bridge.emittedNameMap])).digest("hex");
-+  async function stageServers(directory: string) {
-+    if (!names.size) return [];
++  async function stageServers(directory: string): Promise<{ servers: object[]; readyFile?: string }> {
++    if (!names.size) return { servers: [] };
 +    const catalog = join(directory, "client-tools.json");
 +    await writeFile(catalog, serialized, { mode: 0o600, flag: "wx" });
      const helper = fileURLToPath(new URL("../codebuddy/mcp-server.ts", import.meta.url));
 -    servers.push({ name: CODEBUDDY_MCP_SERVER_NAME, command: process.execPath, args: codeBuddyMcpInvocation(helper, catalog), env: [] });
-+    return [{ name: CODEBUDDY_MCP_SERVER_NAME, command: process.execPath, args: codeBuddyMcpInvocation(helper, catalog), env: [] }];
++    return {
++      servers: [{ name: CODEBUDDY_MCP_SERVER_NAME, command: process.execPath,
++        args: [...codeBuddyMcpInvocation(helper, catalog), "--report-tools-ready", AGY_ACP_LIMITS_FLAG], env: [] }],
++      readyFile: `${catalog}.ready`,
++    };
++  }
++  function resolveCall(call: Record<string, unknown>): {
++    tool: { wire: string; schema: Record<string, unknown>; declared: OcxTool | undefined };
++    input: Record<string, unknown>;
++  } | undefined {
++    const rawInput = call.rawInput ?? call.args;
++    if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return;
++    const direct = names.get(call.name as string);
++    if (direct) return { tool: direct, input: rawInput as Record<string, unknown> };
++    // agy may invoke MCP tools via its generic lazy wrapper `call_mcp_tool` instead of the eager
++    // `mcp_opencodex_<tool>` alias. Unwrap calls targeting our capture server so they are intercepted
++    // identically instead of hanging until agy's 3-minute MCP timeout.
++    if (call.name !== "call_mcp_tool") return;
++    const wrapper = rawInput as Record<string, unknown>;
++    const serverName = wrapper.ServerName ?? wrapper.serverName ?? wrapper.server_name;
++    if (serverName !== CODEBUDDY_MCP_SERVER_NAME) return;
++    const toolName = wrapper.ToolName ?? wrapper.toolName ?? wrapper.tool_name;
++    if (typeof toolName !== "string" || !toolName) return;
++    const tool = names.get(`mcp_${CODEBUDDY_MCP_SERVER_NAME}_${toolName}`) ?? names.get(toolName);
++    if (!tool) return;
++    const rawArgs = wrapper.Arguments ?? wrapper.arguments ?? wrapper.args;
++    let parsedArgs: unknown = rawArgs;
++    if (typeof rawArgs === "string") {
++      try { parsedArgs = rawArgs.trim() ? JSON.parse(rawArgs) : {}; } catch { return; }
++    } else if (rawArgs === undefined || rawArgs === null) {
++      parsedArgs = {};
++    }
++    if (!parsedArgs || typeof parsedArgs !== "object" || Array.isArray(parsedArgs)) return;
++    return { tool, input: parsedArgs as Record<string, unknown> };
    }
 -  function capture(raw: unknown): { id: string; events: AdapterEvent[] } | undefined {
-+  const servers = tmp ? await stageServers(tmp) : [];
 +  function capture(raw: unknown): { id: string; delivered: DeliveredCall; events: AdapterEvent[] } | undefined {
      if (!raw || typeof raw !== "object") return;
      const call = raw as Record<string, unknown>;
      if (typeof call.name !== "string" || typeof call.toolCallId !== "string") return;
-@@ -33,8 +38,9 @@
+     if (call.status === "failed" || call.status === "cancelled") return;
+-    const tool = names.get(call.name);
+-    const input = call.rawInput ?? call.args;
+-    if (!tool || !input || typeof input !== "object" || Array.isArray(input)) return;
+-    const args = { ...input } as Record<string, unknown>;
++    const resolved = resolveCall(call);
++    if (!resolved) return;
++    const { tool, input } = resolved;
++    const args = { ...input };
      const props = tool.schema.properties;
      if (!(props && typeof props === "object" && Object.hasOwn(props, "toolSummary"))) delete args.toolSummary;
++    const argsJson = JSON.stringify(args);
++    const deliveredArgs = canonicalDeliveredArgs(
++      args, argsJson, tool.declared, declaredToolNames, parameterSchemaFor(tool.declared),
++    );
      // Each ACP session may number calls starting at one. Responses ids must be unique across sessions.
 -    return { id: call.toolCallId, events: [
 -      { type: "tool_call_start", id: "call_" + randomUUID(), name: tool.wire },
+-      { type: "tool_call_delta", arguments: JSON.stringify(args) },
 +    const id = "call_" + randomUUID();
-+    return { id: call.toolCallId, delivered: { id, name: tool.wire, argumentsHash: argumentsDigest(args) }, events: [
++    return { id: call.toolCallId, delivered: { id, name: tool.wire, argumentsHash: argumentsDigest(deliveredArgs) }, events: [
 +      { type: "tool_call_start", id, name: tool.wire },
-       { type: "tool_call_delta", arguments: JSON.stringify(args) },
++      { type: "tool_call_delta", arguments: argsJson },
        { type: "tool_call_end" },
      ] };
-@@ -42,10 +48,12 @@
+   }
    const instruction = names.size ? [
      'The user is working in the Codex App project. Use the tools of the "opencodex" MCP server for work on that project. Your own temporary directory is separate.',
      'Use one client tool at a time. Its result will appear in the conversation history. Continue from actual results; report command output and changes you have verified.',
++    'The Codex App renders math only with \\( ... \\) for inline math and \\[ ... \\] for display math, so never use $ or $$ as math delimiters. Inside Markdown tables, write absolute values and norms with \\lvert ... \\rvert and \\lVert ... \\rVert, never a bare |, because every | splits a table cell.',
 +    `A client tool result is cut in the middle when it exceeds the call's max_output_tokens or ${MAX_ACP_TOOL_RESULT_BYTES / 1000} KB. Keep each call's whole output within that, about 400 lines of code in total; when the ranges you need add up to more, read them over several calls.`,
 +    'Do not use your own schedule tool or other timers, because this chat cannot wake you later. To wait, use a client tool call that waits, such as a command that sleeps or polls until the work finishes, and continue the task when it returns.',
      'This is a replay of the same App conversation. Apply the latest user request to the preceding proposal. A clear go-ahead authorizes that proposal within its scope; preserve host approvals and sandbox limits.',
@@ -881,11 +1367,11 @@
      JSON.stringify(Array.from(names, ([alias, tool]) => [tool.wire, alias])),
    ].join("\n") : "";
 -  return { servers, instruction, required: bridge.requireToolCall, capture };
-+  return { servers, catalogKey, stageServers, instruction, required: bridge.requireToolCall, capture };
++  return { catalogKey, stageServers, instruction, required: bridge.requireToolCall, capture };
  }
---- a/src/adapters/agy-acp/continuation.ts
+--- /dev/null
 +++ b/src/adapters/agy-acp/continuation.ts
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,75 @@
 +import { createHash } from "node:crypto";
 +import type { OcxMessage, OcxParsedRequest } from "../../types";
 +import { namespacedToolName } from "../../types/tools";
@@ -944,35 +1430,51 @@
 +  if (index === saved.length || output.digest("hex") !== saved.textHash || !!saved.call !== matchedCall) return;
 +  const suffix = messages.slice(index);
 +  if (!suffix.length) return;
-+  if (!saved.call) return suffix.every(m => m.role === "user") ? suffix : undefined;
-+  if (suffix[0]?.role !== "toolResult" || suffix[0].toolCallId !== saved.call.id
-+      || !suffix.slice(1).every(m => m.role === "user")) return;
++  // Codex appends developer snapshots (<command_sessions>, time context, skill updates) between
++  // turns and after tool results. Accepting them in the continuation suffix preserves the warm
++  // session and prompt cache while still enforcing the exact prefix digest and toolCallId match.
++  const isTurnInput = (m: OcxMessage): boolean => m.role === "user" || m.role === "developer";
++  if (!saved.call) return suffix.every(isTurnInput) ? suffix : undefined;
++  let matchedResult = false;
++  for (const m of suffix) {
++    if (m.role === "toolResult") {
++      if (matchedResult || m.toolCallId !== saved.call.id) return;
++      matchedResult = true;
++    } else if (!isTurnInput(m)) {
++      return;
++    }
++  }
++  if (!matchedResult) return;
 +  return suffix;
 +}
 --- a/src/adapters/agy-acp/policy.ts
 +++ b/src/adapters/agy-acp/policy.ts
-@@ -5,9 +5,12 @@
-  * when use is interactive and user-directed, not an unattended worker pool or automated agent loop,
-  * and points programmatic workloads to a Gemini API key or Vertex AI. OpenCodex documents that and
-  * enforces only signals it can know for certain: a subagent turn (`x-codex-parent-thread-id`), an
+@@ -1,13 +1,11 @@
+ /**
+  * Use policy for the Antigravity ACP provider (plan 080).
+  *
+- * Google permits a personal app to launch the official `agy acp` binary for the user's own account
+- * when use is interactive and user-directed, not an unattended worker pool or automated agent loop,
+- * and points programmatic workloads to a Gemini API key or Vertex AI. OpenCodex documents that and
+- * enforces only signals it can know for certain: a subagent turn (`x-codex-parent-thread-id`), an
 - * unattended Codex turn that Codex itself labels (a memory-pipeline turn, an automatic compaction or a spawned thread), a
-+ * unattended Codex turn that Codex itself labels (a memory-pipeline turn or a spawned thread), a
-  * combo member or a combo's internal decision call, a route chosen by subagent fallback, and a
-  * request the listener classified as remote. No heuristic beyond those is applied.
-+ *
-+ * Local patch: Codex's automatic compaction of a Gemini chat is served. It runs inside the user's own
-+ * chat when the chat reaches its context limit, and refusing it stopped the chat with an error.
+- * combo member or a combo's internal decision call, a route chosen by subagent fallback, and a
+- * request the listener classified as remote. No heuristic beyond those is applied.
++ * Local patch (Antigravity terms, December 2026): Google allows headless and automated runs of the
++ * official CLI and calling it as a subagent from another coding tool, and it forbids sharing one
++ * person's access with other people. The provider therefore refuses only a request the listener
++ * classified as remote. Subagent, spawned-thread, memory, compaction, combo and fallback turns run.
++ * Callers still pass the unattended-turn signals below, and this check ignores them.
   */
  import { detectMemoryModelPhase } from "../../server/responses/memory-models";
  import { isThreadSpawnRequest, isThreadSpawnTurnMetadata } from "../../server/effort-policy";
-@@ -38,20 +41,9 @@
+@@ -38,19 +36,7 @@
    message: string;
  }
- 
+
 -const INTERACTIVE_MESSAGE = "The Antigravity CLI (ACP) provider is for interactive, user-directed turns only: it refuses subagent and spawned-thread turns, Codex memory and automatic compaction turns, combo members and combo decision calls, and subagent-fallback routing, per Google's terms for the agy acp binary. Use a Gemini API key or Vertex AI for programmatic workloads.";
-+const INTERACTIVE_MESSAGE = "The Antigravity CLI (ACP) provider is for interactive, user-directed turns only: it refuses subagent and spawned-thread turns, Codex memory turns, combo members and combo decision calls, and subagent-fallback routing, per Google's terms for the agy acp binary. Use a Gemini API key or Vertex AI for programmatic workloads.";
- const LOCAL_MESSAGE = "The Antigravity CLI (ACP) provider requires a local connection to the proxy host. Hub links and connections classified as remote are refused. Use a Gemini API key or Vertex AI for shared or programmatic workloads.";
- 
+-const LOCAL_MESSAGE = "The Antigravity CLI (ACP) provider requires a local connection to the proxy host. Hub links and connections classified as remote are refused. Use a Gemini API key or Vertex AI for shared or programmatic workloads.";
+-
 -/** Codex labels its own automatic compaction (`request_kind: "compaction"`, `trigger: "auto"`); a manual /compact is user-directed. */
 -function isAutoCompactionMetadata(value: unknown): boolean {
 -  if (typeof value !== "string") return false;
@@ -983,11 +1485,11 @@
 -    return false;
 -  }
 -}
--
++const LOCAL_MESSAGE = "The Antigravity CLI (ACP) provider requires a local connection to the proxy host. Hub links and connections classified as remote are refused. Use a Gemini API key or Vertex AI for shared workloads.";
+
  function isExplicitUserTurn(value: unknown): boolean {
    if (typeof value !== "string") return false;
-   try {
-@@ -74,8 +66,6 @@
+@@ -74,8 +60,6 @@
    const turn = client && typeof client === "object" && "x-codex-turn-metadata" in client
      ? client["x-codex-turn-metadata"] : undefined;
    if (isThreadSpawnTurnMetadata(turn)) return true;
@@ -996,7 +1498,77 @@
    if (inboundTransport !== "websocket" && isThreadSpawnRequest(headers)) return true;
    if (inboundTransport === "websocket") {
      // collab_spawn describes the connection. Only explicit user provenance supersedes a
---- a/src/adapters/agy-acp/warm-process.ts
+@@ -95,10 +79,6 @@
+
+ /** The refusal for a turn this provider must not serve, or undefined when it may run. */
+ export function agyAcpPolicyRefusal(signals: AgyAcpPolicySignals): AgyAcpPolicyRefusal | undefined {
+-  if (signals.headers.has("x-codex-parent-thread-id") || signals.comboAttempt === true || signals.internalDecisionCall === true
+-    || signals.subagentFallback === true || signals.unattendedHttpTurn === true || isUnattendedCodexTurn(signals)) {
+-    return { status: 403, errorType: "permission_error", code: AGY_ACP_INTERACTIVE_ONLY, message: INTERACTIVE_MESSAGE };
+-  }
+   const local = signals.local ?? currentRequestIsLocal();
+   if (!local) return { status: 403, errorType: "permission_error", code: AGY_ACP_LOCAL_ONLY, message: LOCAL_MESSAGE };
+   return undefined;
+--- a/src/adapters/agy-acp/process.ts
++++ b/src/adapters/agy-acp/process.ts
+@@ -164,9 +164,16 @@
+   }
+
+   const noSuchGroup = (error: unknown): boolean => (error as NodeJS.ErrnoException | undefined)?.code === "ESRCH";
++  const closePipes = (): void => {
++    try { child.stdin?.destroy(); } catch { /* best effort */ }
++    try { child.stdout?.destroy(); } catch { /* best effort */ }
++    try { child.stderr?.destroy(); } catch { /* best effort */ }
++  };
+   return new Promise<void>((resolve, reject) => {
+     let leaderExited = leaderGone;
+     let groupSignalled = false;
++    let polling = false;
++    let pollTicks = 0;
+     let settled = false;
+     let pollTimer: ReturnType<typeof setTimeout> | undefined;
+     const finish = (confirmed: boolean): void => {
+@@ -178,24 +185,38 @@
+       if (confirmed) {
+         resolve();
+       } else {
++        closePipes();
+         if (!leaderExited) signalLeader("SIGKILL");
+         reject(unconfirmed());
+       }
+     };
+
+     const pollGroup = (): void => {
++      if (settled) return;
+       try { signalGroup(pid, 0); } catch (error) { return finish(noSuchGroup(error)); }
++      pollTicks += 1;
++      if (pollTicks % 10 === 0) {
++        try { signalGroup(pid, "SIGKILL"); } catch (error) {
++          if (noSuchGroup(error)) return finish(true);
++        }
++        if (!leaderExited) signalLeader("SIGKILL");
++      }
+       pollTimer = set(pollGroup, GROUP_POLL_MS);
+     };
+     const killGroup = (): void => {
+       if (settled) return;
+       if (!groupSignalled) {
++        closePipes();
+         try { signalGroup(pid, "SIGKILL"); } catch (error) {
+           if (!noSuchGroup(error)) return finish(false);
+         }
++        if (!leaderExited) signalLeader("SIGKILL");
+         groupSignalled = true;
+       }
+-      if (leaderExited) pollGroup();
++      if (!polling) {
++        polling = true;
++        pollGroup();
++      }
+     };
+     const onExit = (): void => {
+       if (leaderExited) return;
+--- /dev/null
 +++ b/src/adapters/agy-acp/warm-process.ts
 @@ -0,0 +1,211 @@
 +import { didRunDrainStartHooks, didRunOptionalShutdownHooks, registerAsyncOptionalShutdownHook } from "../../lib/optional-shutdown-hooks";
@@ -1066,7 +1638,7 @@
 +
 +  constructor(readonly key: string, readonly child: AgyAcpChild & Pick<ChildProcess, "off">, private root: TurnWorkspace,
 +              private reap: (child: AgyAcpChild) => Promise<void>, readonly toolServers: readonly object[],
-+              readonly sessionDir: string) {
++              readonly sessionDir: string, readonly logFile?: string) {
 +    workers.add(this);
 +    child.stdin?.on("error", ignore);
 +    child.stderr?.on("data", ignore);
@@ -1210,18 +1782,729 @@
 +    return this.closing;
 +  }
 +}
+--- a/src/adapters/codebuddy/mcp-server.ts
++++ b/src/adapters/codebuddy/mcp-server.ts
+@@ -7,9 +7,10 @@
+  * where the normal approval and sandbox boundary remains authoritative.
+  */
+
++import { writeFileSync } from "node:fs";
+ import { open } from "node:fs/promises";
+ import { serveCodingAgentMcpTools } from "../coding-agent/mcp-server";
+-import { CODEBUDDY_TOOL_LIMITS } from "./tool-bridge";
++import { AGY_ACP_LIMITS_FLAG, AGY_ACP_TOOL_LIMITS, CODEBUDDY_TOOL_LIMITS, type CodeBuddyToolLimits } from "./tool-bridge";
+
+ interface ToolDefinition {
+   name: string;
+@@ -43,26 +44,26 @@
+   return false;
+ }
+
+-async function readCatalogBounded(path: string): Promise<Buffer> {
++async function readCatalogBounded(path: string, limits: CodeBuddyToolLimits): Promise<Buffer> {
+   const handle = await open(path, "r");
+   try {
+     const before = await handle.stat();
+     if (!before.isFile()) throw new Error("tool catalog must be a regular file");
+-    if (before.size > CODEBUDDY_TOOL_LIMITS.maxCatalogBytes) {
++    if (before.size > limits.maxCatalogBytes) {
+       throw new Error("tool catalog is too large");
+     }
+
+     // Read at most limit + 1 from the already-open descriptor. The extra byte
+     // distinguishes an exact-limit file from a file that grew after fstat,
+     // without ever allocating or retaining an attacker-sized input.
+-    const bytes = Buffer.allocUnsafe(CODEBUDDY_TOOL_LIMITS.maxCatalogBytes + 1);
++    const bytes = Buffer.allocUnsafe(limits.maxCatalogBytes + 1);
+     let offset = 0;
+     while (offset < bytes.length) {
+       const result = await handle.read(bytes, offset, bytes.length - offset, offset);
+       if (result.bytesRead === 0) break;
+       offset += result.bytesRead;
+     }
+-    if (offset > CODEBUDDY_TOOL_LIMITS.maxCatalogBytes) {
++    if (offset > limits.maxCatalogBytes) {
+       throw new Error("tool catalog is too large");
+     }
+
+@@ -110,11 +111,11 @@
+   }
+ }
+
+-async function loadTools(path: string): Promise<ToolDefinition[]> {
+-  const bytes = await readCatalogBounded(path);
++async function loadTools(path: string, limits: CodeBuddyToolLimits): Promise<ToolDefinition[]> {
++  const bytes = await readCatalogBounded(path, limits);
+   const parsed: unknown = JSON.parse(bytes.toString("utf8"));
+   if (!Array.isArray(parsed)) throw new Error("tool catalog must be an array");
+-  if (parsed.length > CODEBUDDY_TOOL_LIMITS.maxTools) {
++  if (parsed.length > limits.maxTools) {
+     throw new Error("tool catalog contains too many definitions");
+   }
+
+@@ -124,12 +125,12 @@
+       !isRecord(value)
+       || typeof value.name !== "string"
+       || !MCP_TOOL_NAME_PATTERN.test(value.name)
+-      || utf8Bytes(value.name) > CODEBUDDY_TOOL_LIMITS.maxNameBytes
++      || utf8Bytes(value.name) > limits.maxNameBytes
+       || typeof value.description !== "string"
+       || value.description.length < 1
+       || hasUnpairedSurrogate(value.description)
+       || INVALID_DESCRIPTION_CONTROL_PATTERN.test(value.description)
+-      || utf8Bytes(value.description) > CODEBUDDY_TOOL_LIMITS.maxDescriptionBytes
++      || utf8Bytes(value.description) > limits.maxDescriptionBytes
+       || !isRecord(value.inputSchema)
+     ) {
+       throw new Error("tool catalog contains an invalid definition");
+@@ -142,16 +143,32 @@
+       description: value.description,
+       inputSchema: value.inputSchema,
+     };
+-    if (utf8Bytes(JSON.stringify(definition)) > CODEBUDDY_TOOL_LIMITS.maxToolBytes) {
++    if (utf8Bytes(JSON.stringify(definition)) > limits.maxToolBytes) {
+       throw new Error("tool catalog contains an oversized definition");
+     }
+     return definition;
+   });
+ }
+
+-export async function runCodeBuddyMcpServer(catalogPath: string): Promise<void> {
++export async function runCodeBuddyMcpServer(
++  catalogPath: string, reportToolsReady = false, limits: CodeBuddyToolLimits = CODEBUDDY_TOOL_LIMITS,
++): Promise<void> {
+   if (!catalogPath) throw new Error("missing tool catalog");
+-  await serveCodingAgentMcpTools(await loadTools(catalogPath), "opencodex-codebuddy-capture");
++  const onToolsListed = reportToolsReady
++    ? () => writeFileSync(`${catalogPath}.ready`, "", { mode: 0o600, flag: "w" })
++    : undefined;
++  await serveCodingAgentMcpTools(await loadTools(catalogPath, limits), "opencodex-codebuddy-capture", onToolsListed);
++}
++
++/** Parse the flags after the catalog path; the agy ACP bridge passes both. */
++export function codeBuddyMcpServerFlags(flags: readonly string[]): { reportToolsReady: boolean; limits: CodeBuddyToolLimits } {
++  return {
++    reportToolsReady: flags.includes("--report-tools-ready"),
++    limits: flags.includes(AGY_ACP_LIMITS_FLAG) ? AGY_ACP_TOOL_LIMITS : CODEBUDDY_TOOL_LIMITS,
++  };
++}
++
++if (import.meta.main) {
++  const { reportToolsReady, limits } = codeBuddyMcpServerFlags(process.argv.slice(3));
++  await runCodeBuddyMcpServer(process.argv[2] ?? "", reportToolsReady, limits);
+ }
+-
+-if (import.meta.main) await runCodeBuddyMcpServer(process.argv[2] ?? "");
+--- a/src/adapters/codebuddy/tool-bridge.ts
++++ b/src/adapters/codebuddy/tool-bridge.ts
+@@ -34,6 +34,22 @@
+   maxPatternBytes: 8 * 1024,
+ });
+
++export type CodeBuddyToolLimits = typeof CODEBUDDY_TOOL_LIMITS;
++
++// agy loads the catalog from a file through the capture MCP server (started with
++// AGY_ACP_LIMITS_FLAG), so the CodeBuddy CLI caps on tool count and description size do not apply.
++// A Codex chat that starts without its model catalog entry sends the full catalog: hundreds of app
++// tools, or one code-mode exec tool whose description declares all of them (about 1.4 MB). These
++// bounds only keep the staged file and the capture MCP process small.
++export const AGY_ACP_TOOL_LIMITS: CodeBuddyToolLimits = Object.freeze({
++  ...CODEBUDDY_TOOL_LIMITS,
++  maxTools: 1024,
++  maxDescriptionBytes: 4 * 1024 * 1024,
++  maxToolBytes: 5 * 1024 * 1024,
++  maxCatalogBytes: 16 * 1024 * 1024,
++});
++export const AGY_ACP_LIMITS_FLAG = "--agy-acp-limits";
++
+ // CodeBuddy renders MCP tools as `mcp__<server>__<tool>`. Keep the complete
+ // rendered name comfortably below the common 64-character function-name limit.
+ const MAX_CODEBUDDY_TOOL_ALIAS_CHARS = 40;
+@@ -483,7 +499,7 @@
+     && !INVALID_TOOL_NAME_PATTERN.test(value);
+ }
+
+-function prepareTool(tool: OcxTool, index: number, seenWireNames: Set<string>): PreparedTool {
++function prepareTool(tool: OcxTool, index: number, seenWireNames: Set<string>, limits: CodeBuddyToolLimits): PreparedTool {
+   if (!tool || typeof tool !== "object") throw new Error(`CodeBuddy tool ${index + 1} is not an object.`);
+   if (!validateToolNamePart(tool.name) || (
+     tool.namespace !== undefined && !validateToolNamePart(tool.namespace)
+@@ -491,8 +507,8 @@
+     throw new Error(`CodeBuddy tool ${index + 1} has an invalid name or namespace.`);
+   }
+   const wireName = namespacedToolName(tool.namespace, tool.name);
+-  if (utf8Bytes(wireName) > CODEBUDDY_TOOL_LIMITS.maxNameBytes) {
+-    throw new Error(`CodeBuddy tool ${index + 1} name exceeds ${CODEBUDDY_TOOL_LIMITS.maxNameBytes} bytes.`);
++  if (utf8Bytes(wireName) > limits.maxNameBytes) {
++    throw new Error(`CodeBuddy tool ${index + 1} name exceeds ${limits.maxNameBytes} bytes.`);
+   }
+   if (seenWireNames.has(wireName)) {
+     throw new Error(`CodeBuddy tool catalog contains a duplicate wire name: ${wireName}.`);
+@@ -504,8 +520,8 @@
+     throw new Error(`CodeBuddy tool ${index + 1} has an invalid description.`);
+   }
+   const description = tool.description || `Tool: ${wireName}`;
+-  if (utf8Bytes(description) > CODEBUDDY_TOOL_LIMITS.maxDescriptionBytes) {
+-    throw new Error(`CodeBuddy tool ${index + 1} description exceeds ${CODEBUDDY_TOOL_LIMITS.maxDescriptionBytes} bytes.`);
++  if (utf8Bytes(description) > limits.maxDescriptionBytes) {
++    throw new Error(`CodeBuddy tool ${index + 1} description exceeds ${limits.maxDescriptionBytes} bytes.`);
+   }
+
+   let inputSchema: Record<string, unknown>;
+@@ -518,7 +534,7 @@
+   return { source: tool, wireName, description, inputSchema };
+ }
+
+-function buildToolBridge(parsed: OcxParsedRequest): CodeBuddyToolBridge {
++function buildToolBridge(parsed: OcxParsedRequest, limits: CodeBuddyToolLimits): CodeBuddyToolBridge {
+   const allTools = parsed.context.tools ?? [];
+   if (!Array.isArray(allTools)) throw new Error("CodeBuddy tool catalog must be an array.");
+
+@@ -550,12 +566,12 @@
+   if (requireToolCall && selected.length === 0) {
+     throw new Error("CodeBuddy tool_choice requires a tool, but no matching tool is available.");
+   }
+-  if (selected.length > CODEBUDDY_TOOL_LIMITS.maxTools) {
+-    throw new Error(`CodeBuddy tool catalog exceeds the ${CODEBUDDY_TOOL_LIMITS.maxTools}-tool limit.`);
++  if (selected.length > limits.maxTools) {
++    throw new Error(`CodeBuddy tool catalog exceeds the ${limits.maxTools}-tool limit.`);
+   }
+
+   const seenWireNames = new Set<string>();
+-  const prepared = selected.map(({ index, tool }) => prepareTool(tool, index, seenWireNames));
++  const prepared = selected.map(({ index, tool }) => prepareTool(tool, index, seenWireNames, limits));
+   const aliases = codeBuddyToolAliases(prepared.map(tool => tool.wireName));
+   const definitions = prepared.map((tool, index): CodeBuddyMcpToolDefinition => {
+     const definition = {
+@@ -563,13 +579,13 @@
+       description: tool.description,
+       inputSchema: tool.inputSchema,
+     };
+-    if (serializedBytes(definition) > CODEBUDDY_TOOL_LIMITS.maxToolBytes) {
+-      throw new Error(`CodeBuddy tool ${index + 1} definition exceeds ${CODEBUDDY_TOOL_LIMITS.maxToolBytes} bytes.`);
++    if (serializedBytes(definition) > limits.maxToolBytes) {
++      throw new Error(`CodeBuddy tool ${index + 1} definition exceeds ${limits.maxToolBytes} bytes.`);
+     }
+     return definition;
+   });
+-  if (serializedBytes(definitions) > CODEBUDDY_TOOL_LIMITS.maxCatalogBytes) {
+-    throw new Error(`CodeBuddy tool catalog exceeds ${CODEBUDDY_TOOL_LIMITS.maxCatalogBytes} bytes.`);
++  if (serializedBytes(definitions) > limits.maxCatalogBytes) {
++    throw new Error(`CodeBuddy tool catalog exceeds ${limits.maxCatalogBytes} bytes.`);
+   }
+
+   const emittedNameMap = new Map<string, string>();
+@@ -586,6 +602,8 @@
+   return { tools, emittedNameMap, requireToolCall };
+ }
+
+-export function buildCodeBuddyToolBridge(parsed: OcxParsedRequest): CodeBuddyToolBridge {
+-  return buildToolBridge(parsed);
++export function buildCodeBuddyToolBridge(
++  parsed: OcxParsedRequest, limits: CodeBuddyToolLimits = CODEBUDDY_TOOL_LIMITS,
++): CodeBuddyToolBridge {
++  return buildToolBridge(parsed, limits);
+ }
+--- a/src/adapters/coding-agent/mcp-server.ts
++++ b/src/adapters/coding-agent/mcp-server.ts
+@@ -1,7 +1,7 @@
+ import { readFile } from "node:fs/promises";
+ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+-import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
++import { CallToolRequestSchema, ListToolsRequestSchema, type RequestId } from "@modelcontextprotocol/sdk/types.js";
+
+ export interface CodingAgentMcpTool {
+   name: string;
+@@ -9,20 +9,50 @@
+   inputSchema: Record<string, unknown>;
+ }
+
++const DEFAULT_CAPTURE_TIMEOUT_MS = 15_000;
++
+ /** Advertise client tools without executing them: only Codex/client may execute a call. */
+-export async function serveCodingAgentMcpTools(tools: CodingAgentMcpTool[], serverName: string): Promise<void> {
++export async function serveCodingAgentMcpTools(
++  tools: CodingAgentMcpTool[], serverName: string, onToolsListed?: () => void,
++  captureTimeoutMs = DEFAULT_CAPTURE_TIMEOUT_MS,
++): Promise<void> {
+   const exitOnStdinClose = (): void => process.exit(0);
+   process.stdin.on("end", exitOnStdinClose);
+   process.stdin.on("close", exitOnStdinClose);
+
+   const names = new Set(tools.map(tool => tool.name));
+   const server = new Server({ name: serverName, version: "1.0.0" }, { capabilities: { tools: {} } });
+-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
+-  server.setRequestHandler(CallToolRequestSchema, async request => {
++  const transport = new StdioServerTransport();
++  const listRequests = new Set<RequestId>();
++  if (onToolsListed) {
++    const send = transport.send.bind(transport);
++    transport.send = async message => {
++      await send(message);
++      if ("id" in message && "result" in message && listRequests.delete(message.id)) {
++        onToolsListed?.();
++        onToolsListed = undefined;
++        listRequests.clear();
++      }
++    };
++  }
++  server.setRequestHandler(ListToolsRequestSchema, async (_request, { requestId }) => {
++    if (onToolsListed) listRequests.add(requestId);
++    return { tools };
++  });
++  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+     if (!names.has(request.params.name)) throw new Error("unknown isolated tool");
+-    return new Promise<never>(() => {});
++    return new Promise<never>((_resolve, reject) => {
++      const timer = setTimeout(() => {
++        reject(new Error("OpenCodex capture tool call was not intercepted before timeout. Call the opencodex MCP tool directly."));
++      }, captureTimeoutMs);
++      timer.unref?.();
++      extra.signal?.addEventListener("abort", () => {
++        clearTimeout(timer);
++        reject(new Error("capture tool call aborted"));
++      }, { once: true });
++    });
+   });
+-  await server.connect(new StdioServerTransport());
++  await server.connect(transport);
+ }
+
+ export async function runCodingAgentMcpServer(catalogPath: string): Promise<void> {
+--- a/src/cli/index.ts
++++ b/src/cli/index.ts
+@@ -228,8 +228,9 @@
+ // Handle these private entrypoints before CLI preflight or command dispatch.
+ if (process.argv[2] === "__codebuddy-mcp" || process.argv[2] === "__qoder-mcp") {
+   if (process.argv[2] === "__codebuddy-mcp") {
+-    const { runCodeBuddyMcpServer } = await import("../adapters/codebuddy/mcp-server");
+-    await runCodeBuddyMcpServer(process.argv[3] ?? "");
++    const { codeBuddyMcpServerFlags, runCodeBuddyMcpServer } = await import("../adapters/codebuddy/mcp-server");
++    const { reportToolsReady, limits } = codeBuddyMcpServerFlags(process.argv.slice(4));
++    await runCodeBuddyMcpServer(process.argv[3] ?? "", reportToolsReady, limits);
+   } else {
+     const { runCodingAgentMcpServer } = await import("../adapters/coding-agent/mcp-server");
+     await runCodingAgentMcpServer(process.argv[3] ?? "");
+--- a/src/codex/inject/restore.ts
++++ b/src/codex/inject/restore.ts
+@@ -4,7 +4,7 @@
+ import { loadConfig } from "../../config";
+ import { StopRestoreOwnershipError } from "../../client/restore-ownership";
+ import { withHistoryWriteSerialization } from "../history-lock";
+-import { shouldSyncCodexOnStart } from "../desired-state";
++import { codexIntegrationEnabled, shouldSyncCodexOnStart } from "../desired-state";
+ import { siblingOfLivePort, siblingSkipMessage } from "../sibling-start";
+ import { withCatalogWriteSerialization } from "../catalog-write-serialization";
+ import { restoreCodexCatalogWithPermit } from "../catalog/sync";
+@@ -538,12 +538,24 @@
+  * `journaledCatalogPath` must be captured by the CALLER, before the config half runs: a
+  * successful journal restore deletes the journal, and a config restore can remove
+  * `model_catalog_json`. Reading it here would be too late in both cases (#1798).
++ *
++ * `catalogOwned` is captured at the same point. Without a journaled injection and with Codex
++ * integration off, opencodex never wrote the configured catalog: its routed rows belong to whoever
++ * pointed Codex at the proxy by hand (for example a maintained picker catalog). Startup leaves that
++ * catalog alone, so stopping must not strip it either.
+  */
+ function restoreCodexCatalogArtifact(
+   revalidateDesiredState: boolean,
+   journaledCatalogPath: string | null,
++  catalogOwned: boolean,
+   options: RestoreConfigOptions = {},
+ ): CodexRestoreCatalogResult {
++  if (!catalogOwned) {
++    return {
++      state: "skipped", changed: false, removed: 0, kept: 0, path: journaledCatalogPath,
++      message: "Codex integration is off and opencodex has no record of writing this catalog; it was left unchanged.",
++    };
++  }
+   const owningCodexHome = getCodexHome();
+   try {
+     const restored = withCatalogWriteSerialization(owningCodexHome, permit => guardedRestoreWrite(options, () =>
+@@ -636,7 +648,9 @@
+   // Captured before the config half: a successful journal restore DELETES the journal, and
+   // restoring the config can drop `model_catalog_json`. Either one would hide the routed
+   // catalog we actually wrote (#1798).
+-  const journaledCatalogPath = journaledInjectedCatalogPath() ?? readCodexCatalogPath();
++  const injectedCatalogPath = journaledInjectedCatalogPath();
++  const journaledCatalogPath = injectedCatalogPath ?? readCodexCatalogPath();
++  const catalogOwned = injectedCatalogPath !== null || codexIntegrationEnabled(loadConfig());
+   let config: CodexRestoreConfigResult;
+   let transitionReceipt: { nativeGeneration: number; currentTxId: string } | undefined;
+
+@@ -744,7 +758,7 @@
+
+   if (config.state === "failed") return failedConfigRestoreEnvelope(config);
+   guardedRestoreWrite(options, () => notifyCatalogPublication({ kind: "native-released", path: journaledCatalogPath }));
+-  const catalog = restoreCodexCatalogArtifact(options.revalidateDesiredState === true, journaledCatalogPath, options);
++  const catalog = restoreCodexCatalogArtifact(options.revalidateDesiredState === true, journaledCatalogPath, catalogOwned, options);
+   // Catalog failures are artifact results; a caller-policy refusal must also stop later work.
+   guardedRestoreWrite(options, () => {});
+   // Re-asked after the config half, because the store can paginate mid-transaction. Deciding
+@@ -852,14 +866,16 @@
+   // Captured before the config half: a successful journal restore DELETES the journal, and
+   // restoring the config can drop `model_catalog_json`. Either one would hide the routed
+   // catalog we actually wrote (#1798).
+-  const journaledCatalogPath = journaledInjectedCatalogPath() ?? readCodexCatalogPath();
++  const injectedCatalogPath = journaledInjectedCatalogPath();
++  const journaledCatalogPath = injectedCatalogPath ?? readCodexCatalogPath();
++  const catalogOwned = injectedCatalogPath !== null || codexIntegrationEnabled(loadConfig());
+   const config = restoreCodexConfigInline("sync", options);
+   if (config.state === "failed") return failedConfigRestoreEnvelope(config);
+   guardedRestoreWrite(options, () => notifyCatalogPublication({ kind: "native-released", path: journaledCatalogPath }));
+   // Same mid-transaction pagination re-check as the async path.
+   const historyStoodDown = historyStandsDown
+     || resolveRestoreHistoryDisposition(options.removeProviderTable).kind === "stand-down";
+-  const catalog = restoreCodexCatalogArtifact(options.revalidateDesiredState === true, journaledCatalogPath, options);
++  const catalog = restoreCodexCatalogArtifact(options.revalidateDesiredState === true, journaledCatalogPath, catalogOwned, options);
+   guardedRestoreWrite(options, () => {});
+   // Design B (loopback) steady state: threads are already tagged openai, so prove the
+   // no-op with a readonly probe instead of write-opening a DB the Codex app may hold
+--- a/src/config/load-degrade.ts
++++ b/src/config/load-degrade.ts
+@@ -11,7 +11,7 @@
+ import { fallbackPolicyError } from "./schema/fallback-policy";
+ import { subscriptionReserveConfigError } from "./schema/subscription-reserve";
+ import { anthropicSidecarConfigError } from "./schema/anthropic-account-pool";
+-import { agyAcpProviderFieldIssues, agyAcpUnattendedTargetIssues } from "./schema/agy-acp-references";
++import { agyAcpProviderFieldIssues } from "./schema/agy-acp-references";
+ import {
+   modelPinnedEffortsConfigError,
+   pinnedReasoningEffortConfigError,
+@@ -202,7 +202,7 @@
+   }
+ }
+
+-/** Repair ACP-specific provider fields and unattended selectors on disk reads. */
++/** Repair ACP-specific provider fields on disk reads. */
+ export function sanitizeAgyAcpForLoad(
+   parsed: unknown,
+   warn: (message: string) => void = message => console.warn(`⚠️  config.json ${message}`),
+@@ -216,39 +216,6 @@
+       : segment).join(".");
+     warn(path + ": " + issue.message + " " + repair);
+   };
+-  // Fallback issues are indexed into their original arrays. Remove later entries first.
+-  for (const issue of agyAcpUnattendedTargetIssues(root).reverse()) {
+-    const [section, field, index] = issue.path;
+-    if (section === "memoryModels" && typeof field === "string") {
+-      const memory = rawConfigRecord(root.memoryModels);
+-      if (memory) delete memory[field];
+-    } else if (section === "injectionModel") {
+-      root.syncCodexSubagentDefaults = false;
+-    } else if (section === "compactionRouting") {
+-      const compaction = rawConfigRecord(root.compactionRouting);
+-      if (compaction && Array.isArray(compaction.triggers)) {
+-        const remaining = compaction.triggers.filter(trigger => trigger !== "auto");
+-        if (remaining.length) compaction.triggers = remaining;
+-        else delete root.compactionRouting;
+-      }
+-    } else if (section === "shadowCallIntercept") {
+-      const shadow = rawConfigRecord(root.shadowCallIntercept);
+-      if (shadow) shadow.enabled = false;
+-    } else if (section === "subagentModelFallback" && Array.isArray(root.subagentModelFallback) && typeof field === "number") {
+-      root.subagentModelFallback.splice(field, 1);
+-    } else if (section === "subagentModelFallbackByModel" && typeof field === "string" && typeof index === "number") {
+-      const byModel = rawConfigRecord(root.subagentModelFallbackByModel);
+-      const fallback = byModel?.[field];
+-      if (byModel && Array.isArray(fallback)) {
+-        fallback.splice(index, 1);
+-        if (fallback.length === 0) delete byModel[field];
+-      }
+-    }
+-    const repair = section === "injectionModel" ? "Disabling managed subagent default sync on load."
+-      : section === "compactionRouting" ? "Ignoring the automatic compaction trigger on load."
+-      : "Ignoring this target on load.";
+-    report(issue, repair);
+-  }
+   const providers = rawConfigRecord(root.providers);
+   // Apply indexed removals from the end so earlier model entries retain their indices.
+   for (const issue of agyAcpProviderFieldIssues(root).reverse()) {
+--- a/src/config/schema/agy-acp-references.ts
++++ b/src/config/schema/agy-acp-references.ts
+@@ -5,44 +5,29 @@
+  * routed-config, key store or runtime selection state, so validating a config never reads a
+  * credential and never depends on cooldowns or health. An ACP provider is the canonical
+  * `antigravity-acp` row (whatever adapter it was saved with) or any row whose adapter is `agy-acp`.
++ *
++ * Local patch (Antigravity terms, December 2026): Google allows automated runs of the official CLI
++ * and calling it as a subagent, so an ACP model may be a combo target, a combo decision model, a
++ * subagent default or fallback, a memory model or an automatic-compaction model. These rules check
++ * only that the provider uses the CLI's own sign-in and lists Gemini or Claude model ids.
+  */
+-import { AGY_ACP_DEFAULT_MODEL, AGY_ACP_SEED_MODELS } from "../../providers/registry/agy-acp-models";
+-import { aliasTemplateError, expandAliasTemplate } from "../../providers/alias-template";
+-import { isBareOpenAiFamilyModel } from "../../codex/control-plane-models";
+-import { OPENAI_CODEX_PROVIDER_ID } from "../../providers/openai-tiers-destination";
+-import { effectiveModelAliases } from "../../providers/default-aliases";
+-import { COMBO_NAMESPACE, preservesPhysicalComboProvider } from "../../combos/identifiers";
+
+ export const AGY_ACP_PROVIDER_ID = "antigravity-acp";
+ export const AGY_ACP_ADAPTER = "agy-acp";
+
+ type ProviderLike = {
+-  disabled?: unknown;
+-  defaultAliases?: unknown;
+   adapter?: unknown; apiKey?: unknown; apiKeyPool?: unknown; authMode?: unknown; models?: unknown; defaultModel?: unknown;
+-  modelAliases?: unknown; alias?: unknown; aliasTemplate?: unknown; oauthAccountFailover?: unknown;
++  modelAliases?: unknown; oauthAccountFailover?: unknown;
+   anthropicAccountPool?: unknown; codexAccountMode?: unknown;
+ };
+-type ComboLike = { alias?: unknown; targets?: unknown; decisionModel?: unknown };
+ export interface ConfigLike {
+   providers?: Record<string, unknown>;
+-  defaultProvider?: unknown;
+-  defaultModelAliases?: unknown;
+-  combos?: unknown;
+   customModels?: unknown;
+-  subagentModelFallback?: unknown;
+-  subagentModelFallbackByModel?: unknown;
+-  memoryModels?: unknown;
+-  injectionModel?: unknown;
+-  syncCodexSubagentDefaults?: unknown;
+-  compactionRouting?: unknown;
+-  shadowCallIntercept?: unknown;
+ }
+ export interface AgyAcpConfigIssue { path: (string | number)[]; message: string }
+
+ const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
+ const GEMINI_ID = /^(?:gemini|claude)[-.]/i;
+-const EFFORT_SUFFIX = /(?:[-@:](?:minimal|low|medium|high|xhigh|max|none))$/i;
+
+ export function isAgyAcpProvider(name: string, provider: unknown): boolean {
+   return name === AGY_ACP_PROVIDER_ID || (isRecord(provider) && provider.adapter === AGY_ACP_ADAPTER);
+@@ -54,19 +39,6 @@
+     : [];
+ }
+
+-function comboEntries(config: ConfigLike): Array<[string, ComboLike]> {
+-  return isRecord(config.combos)
+-    ? Object.entries(config.combos).filter((entry): entry is [string, ComboLike] => isRecord(entry[1]))
+-    : [];
+-}
+-
+-function comboTargetProviders(combo: ComboLike): string[] {
+-  if (!Array.isArray(combo.targets)) return [];
+-  return combo.targets
+-    .map(target => (isRecord(target) && typeof target.provider === "string" ? target.provider.trim() : ""))
+-    .filter(Boolean);
+-}
+-
+ /** customModels rows that name a provider: `{provider, modelId}`, as the router reads them. */
+ function customModelEntries(config: ConfigLike): Array<{ provider: string; modelId: unknown; index: number }> {
+   if (!Array.isArray(config.customModels)) return [];
+@@ -74,87 +46,6 @@
+     isRecord(row) && typeof row.provider === "string" ? [{ provider: row.provider, modelId: row.modelId, index }] : []);
+ }
+
+-/** Configured routing claims plus the canonical ACP seed, reserved conservatively. */
+-function staticRoutingIds(name: string, provider: ProviderLike): Set<string> {
+-  const ids = new Set<string>();
+-  if (Array.isArray(provider.models)) for (const m of provider.models) if (typeof m === "string") ids.add(m);
+-  if (typeof provider.defaultModel === "string") ids.add(provider.defaultModel);
+-  if (name === AGY_ACP_PROVIDER_ID) {
+-    ids.add(AGY_ACP_DEFAULT_MODEL);
+-    for (const m of AGY_ACP_SEED_MODELS) ids.add(m);
+-  }
+-  return ids;
+-}
+-
+-/**
+- * Every configured provider a model selector could structurally resolve to. Conservative on
+- * purpose: a selector the structure cannot place resolves to the default provider, so an
+- * unresolved reference is never treated as safely elsewhere. Model aliases map one native id to
+- * one alias inside one provider (they never name another alias), so one lookup level is complete.
+- * Provider and model aliases compare case-insensitively, as the router does.
+- */
+-export function selectorCandidateProviders(config: ConfigLike, selector: string): Set<string> {
+-  const out = new Set<string>();
+-  const raw = selector.trim();
+-  if (!raw) return out;
+-  const providers = providerEntries(config);
+-  const combos = comboEntries(config);
+-  const physicalCombo = preservesPhysicalComboProvider({
+-    providers: config.providers ?? {}, combos: isRecord(config.combos) ? config.combos : undefined,
+-  });
+-  const comboNamed = (name: string) => combos.filter(([id, combo]) => id === name || combo.alias === name);
+-  if (!physicalCombo && raw.startsWith(`${COMBO_NAMESPACE}/`)) {
+-    for (const [, combo] of comboNamed(raw.slice(COMBO_NAMESPACE.length + 1))) for (const p of comboTargetProviders(combo)) out.add(p);
+-    return out;
+-  }
+-  const slash = raw.indexOf("/");
+-  if (slash > 0) {
+-    const prefix = raw.slice(0, slash);
+-    const lower = prefix.toLowerCase();
+-    for (const [name, provider] of providers) {
+-      if (name === prefix || (typeof provider.alias === "string" && provider.alias.trim().toLowerCase() === lower)) out.add(name);
+-    }
+-    if (out.size > 0) return out;
+-  }
+-  const openai = providers.find(([name]) => name === OPENAI_CODEX_PROVIDER_ID)?.[1];
+-  if (openai && openai.disabled !== true && isBareOpenAiFamilyModel(raw)) return new Set([OPENAI_CODEX_PROVIDER_ID]);
+-  const bases = new Set([raw, raw.replace(EFFORT_SUFFIX, "")]);
+-  const lowerBases = [...bases].map(base => base.toLowerCase());
+-  const customModels = customModelEntries(config);
+-  for (const [name, provider] of providers) {
+-    if (provider.disabled === true) continue;
+-    const routingIds = staticRoutingIds(name, provider);
+-    const catalogIds = customModels.flatMap(row =>
+-      row.provider === name && typeof row.modelId === "string" ? [row.modelId] : []);
+-    // Reserve catalog-only ACP IDs conservatively without letting other catalogs hide the default.
+-    if (isAgyAcpProvider(name, provider)) for (const id of catalogIds) routingIds.add(id);
+-    const known = [...new Set([...routingIds, ...catalogIds])];
+-    const manual = isRecord(provider.modelAliases) ? provider.modelAliases : {};
+-    const modelAliases = Object.fromEntries(Object.entries(manual)
+-      .filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+-    const assigned = effectiveModelAliases({ defaultModelAliases: config.defaultModelAliases === true }, {
+-      modelAliases, defaultAliases: typeof provider.defaultAliases === "boolean" ? provider.defaultAliases : undefined,
+-    }, known);
+-    const aliases = new Set([...assigned.values()].map(({ alias }) => alias.toLowerCase()));
+-    const template = provider.aliasTemplate;
+-    if (typeof template === "string" && !aliasTemplateError(template)) {
+-      const providerAlias = typeof provider.alias === "string" ? provider.alias.trim() || undefined : undefined;
+-      for (const modelId of known) {
+-        if (assigned.has(modelId)) continue;
+-        const expanded = expandAliasTemplate(template, providerAlias, modelId);
+-        // The structural check reserves potential matches even if the live roster has a collision.
+-        if ("alias" in expanded) aliases.add(expanded.alias.toLowerCase());
+-      }
+-    }
+-    if ([...bases].some(base => routingIds.has(base)) || lowerBases.some(base => aliases.has(base))) out.add(name);
+-  }
+-  for (const base of bases) {
+-    for (const [, combo] of comboNamed(base)) for (const p of comboTargetProviders(combo)) out.add(p);
+-  }
+-  if (out.size === 0 && typeof config.defaultProvider === "string") out.add(config.defaultProvider);
+-  return out;
+-}
+-
+ const CREDENTIAL_MESSAGE = "The Antigravity CLI (ACP) provider uses the CLI's own sign-in: it takes no API key, key pool, account or OAuth setting.";
+
+ /** Invalid ACP-only settings. The disk loader uses the same checks to repair just these leaves. */
+@@ -199,59 +90,5 @@
+       issues.push({ path: ["customModels", row.index, "modelId"], message: "The Antigravity CLI (ACP) provider serves Gemini and Claude models only." });
+     }
+   }
+-  for (const [id, combo] of comboEntries(config)) {
+-    // A JEV decision model runs an automated decision call on every request through the combo.
+-    if (typeof combo.decisionModel === "string" && [...selectorCandidateProviders(config, combo.decisionModel)].some(name => acp.has(name))) {
+-      issues.push({ path: ["combos", id, "decisionModel"], message: "The Antigravity CLI (ACP) provider cannot decide for a combo: it serves interactive, user-directed turns only." });
+-    }
+-    if (!Array.isArray(combo.targets)) continue;
+-    combo.targets.forEach((target, i) => {
+-      const provider = isRecord(target) && typeof target.provider === "string" ? target.provider.trim() : "";
+-      if (provider && acp.has(provider)) {
+-        issues.push({ path: ["combos", id, "targets", i, "provider"], message: "The Antigravity CLI (ACP) provider cannot be a combo target: it serves interactive, user-directed turns only." });
+-      }
+-    });
+-  }
+-  return issues.concat(agyAcpUnattendedTargetIssues(config));
+-}
+-
+-/** Selectors the adapter refuses for unattended helpers and subagents. */
+-export function agyAcpUnattendedTargetIssues(config: ConfigLike): AgyAcpConfigIssue[] {
+-  const issues: AgyAcpConfigIssue[] = [];
+-  if (!providerEntries(config).some(([name, provider]) => isAgyAcpProvider(name, provider))) return issues;
+-  const selectsAcp = (selector: unknown): boolean =>
+-    typeof selector === "string" && [...selectorCandidateProviders(config, selector)].some(name => {
+-      const provider = config.providers?.[name];
+-      return isRecord(provider) && isAgyAcpProvider(name, provider);
+-    });
+-  const fallbackMessage = "The Antigravity CLI (ACP) provider cannot be a subagent fallback: it serves interactive, user-directed turns only.";
+-  const checkList = (list: unknown, path: (string | number)[]): void => {
+-    if (!Array.isArray(list)) return;
+-    list.forEach((entry, i) => {
+-      if (selectsAcp(entry)) issues.push({ path: [...path, i], message: fallbackMessage });
+-    });
+-  };
+-  checkList(config.subagentModelFallback, ["subagentModelFallback"]);
+-  if (isRecord(config.subagentModelFallbackByModel)) {
+-    for (const [model, list] of Object.entries(config.subagentModelFallbackByModel)) checkList(list, ["subagentModelFallbackByModel", model]);
+-  }
+-  if (config.syncCodexSubagentDefaults === true && selectsAcp(config.injectionModel)) {
+-    issues.push({ path: ["injectionModel"], message: "The Antigravity CLI (ACP) provider cannot be the managed subagent default: it serves interactive, user-directed turns only." });
+-  }
+-  const compaction = config.compactionRouting;
+-  if (isRecord(compaction) && Array.isArray(compaction.triggers) && compaction.triggers.includes("auto") && selectsAcp(compaction.model)) {
+-    issues.push({ path: ["compactionRouting", "model"], message: "The Antigravity CLI (ACP) provider cannot run automatic compaction: it serves interactive, user-directed turns only." });
+-  }
+-  if (isRecord(config.memoryModels)) {
+-    for (const phase of ["extract", "consolidation"] as const) {
+-      const setting = config.memoryModels[phase];
+-      if (isRecord(setting) && selectsAcp(setting.model)) {
+-        issues.push({ path: ["memoryModels", phase, "model"], message: "The Antigravity CLI (ACP) provider cannot run Codex memory turns: it serves interactive, user-directed turns only." });
+-      }
+-    }
+-  }
+-  if (isRecord(config.shadowCallIntercept) && config.shadowCallIntercept.enabled === true && selectsAcp(config.shadowCallIntercept.model)) {
+-    issues.push({ path: ["shadowCallIntercept", "model"], message: "The Antigravity CLI (ACP) provider cannot be the shadow-call target: it serves interactive, user-directed turns only." });
+-  }
+   return issues;
+ }
+--- a/src/server/management/agent-settings-routes.ts
++++ b/src/server/management/agent-settings-routes.ts
+@@ -23,7 +23,6 @@
+ import { captureConfigTopLevelRollback, parsedConfigRebaseDeletionKeys, projectConfigRebaseProvenance } from "../../config/rebase-provenance";
+ import { ConfigWritePublishedError } from "../../config/persist-unlocked";
+ import { anthropicSidecarPatchError } from "../../config/schema/anthropic-account-pool";
+-import { agyAcpUnattendedTargetIssues } from "../../config/schema/agy-acp-references";
+ import { isAnthropicInstanceId } from "../../providers/anthropic-instance-id";
+ import {
+   adoptPersistedClaudeCode,
+@@ -758,11 +757,6 @@
+       if (nextSyncCodexSubagentDefaults && nextEffort !== undefined && !isCodexReasoningEffort(nextEffort)) {
+         return jsonResponse({ error: "syncCodexSubagentDefaults requires a supported Codex reasoning effort" }, 400);
+       }
+-      if (nextSyncCodexSubagentDefaults) {
+-        const issue = agyAcpUnattendedTargetIssues({ ...config, injectionModel: nextModel, syncCodexSubagentDefaults: true })
+-          .find(({ path }) => path[0] === "injectionModel");
+-        if (issue) return jsonResponse({ error: `injectionModel: ${issue.message}` }, 400);
+-      }
+
+       config.multiAgentGuidanceEnabled = nextEnabled;
+       if (nextSyncCodexSubagentDefaults) config.syncCodexSubagentDefaults = true;
+--- a/src/server/management/config-routes.ts
++++ b/src/server/management/config-routes.ts
+@@ -6,7 +6,6 @@
+ import { getMainAccountExternalUsageWarning } from "../../codex/main-account-external-usage";
+ import { getObservedMainQuotaIdentityKey } from "../../codex/main-account-cache";
+ import { compactionRoutingSchema, memoryModelsSchema, reasoningRetentionSchema } from "../../config/schema/leaf-validators";
+-import { agyAcpUnattendedTargetIssues } from "../../config/schema/agy-acp-references";
+ import { compactionRecoverySchema } from "../../config/schema/compaction-recovery";
+ import { mainAccountHardLockFallbackSchema } from "../../config/schema/main-account-hard-lock-fallback";
+ import { anthropicSidecarPatchError } from "../../config/schema/anthropic-account-pool";
+@@ -704,15 +703,6 @@
+     let authlessIsEnabled = false, clientCompactionIsEnabled = false, fastRowsIsEnabled = false;
+     let desktopSwitchesChanged = false, fastRowsChanged = false, reserveIsEnabled = false, reserveChanged = false;
+     const refusal = await settleConfigRoot(configRoot(), () => {
+-      if (memoryModels?.success || compactionRouting?.success) {
+-        const issue = agyAcpUnattendedTargetIssues({
+-          ...config,
+-          ...(memoryModels?.success ? { memoryModels: memoryModels.data } : {}),
+-          ...(compactionRouting?.success ? { compactionRouting: compactionRouting.data } : {}),
+-        }).find(({ path }) => (path[0] === "memoryModels" && memoryModels?.success)
+-          || (path[0] === "compactionRouting" && compactionRouting?.success));
+-        if (issue) return jsonResponse({ error: `${issue.path.join(".")}: ${issue.message}` }, 400);
+-      }
+       if (hardLockThresholds) {
+         hardLockThresholds = { ...config.codexMainAccountHardLockThresholds, ...hardLockThresholds };
+         const defaults = resolveMainAccountHardLockThresholds(undefined);
 --- a/src/server/responses/request-prepare.ts
 +++ b/src/server/responses/request-prepare.ts
-@@ -295,6 +295,8 @@
+@@ -295,6 +295,11 @@
        : options.promptCacheKeyIsSharedCohort === false ? "metadata-derived" : "caller",
      contextPrincipalIdOf(options.admission),
    );
 +  // Capture actual chat headers before a shared prompt-cache key can be promoted.
-+  const agyThread = req.headers.get("thread-id") || req.headers.get("session-id") || req.headers.get("session_id");
++  // A subagent can share its parent's session-id, so a subagent turn keys its agy session by its own thread-id only.
++  const agyThread = req.headers.has("x-codex-parent-thread-id")
++    ? req.headers.get("thread-id")
++    : req.headers.get("thread-id") || req.headers.get("session-id") || req.headers.get("session_id");
    // After the diagnostic above: a body prompt_cache_key stands in for a missing session header (#9137).
    if (inboundWire === "responses" && options.promptCacheKeyIsSharedCohort !== true) {
      promotePromptCacheKeySession(req.headers, body, options.admission);
-@@ -646,6 +648,10 @@
+@@ -646,6 +651,10 @@
        : previousResponseProviderState(parsed.previousResponseId);
      if (providerContinuationCandidate) parsed._providerContinuationCandidate = providerContinuationCandidate;
      if (inboundOwnThreadId) parsed._codexOwnThreadId = inboundOwnThreadId;
