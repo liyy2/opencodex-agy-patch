@@ -19,6 +19,8 @@ cd opencodex-agy-patch
 
 **Moving from patched 2.100.11?** The `npm install` above replaces the patched files, so you don't need to undo the old patch. Then run `git pull --ff-only` and `./apply.sh` in your checkout.
 
+**Already using an earlier 2.100.35 patch?** [Undo it](#undo) with your old checkout before pulling, or reinstall the clean npm package. Then run `git pull --ff-only` and `./apply.sh`.
+
 The installer finds the patch for the installed version, runs a dry run, backs up `src` and applies the patch. Override either default if needed.
 
 | Variable | Default |
@@ -44,6 +46,8 @@ OpenCodex 2.100.35 has its own session reuse, tool capture and quota detection f
 | Long chat in a fresh session | Keeps 180,000 bytes | Adds up to 300,000 bytes of earlier history |
 | Persistent HTTP 429 or 503 | Waits for `agy` to finish retrying | Stops on attempt two (429) or four (503) |
 | Tool call the bridge misses | Hangs until `agy` times out | Fails after 15 seconds |
+| Tool descriptions in Codex code mode | `agy` 1.5.26 or newer shows Gemini only tool names, so it guesses how to use them | Gemini sees the full descriptions, up to 32 KB in total |
+| Blank command output in Codex code mode | Gemini retries blindly | Gemini is told to pass output to `text()`, and a blank result says why it is blank |
 | Client tools | Up to 128, then code mode only | Up to 1,024, then code mode only |
 
 ## Session reuse and limits
