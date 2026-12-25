@@ -46,7 +46,8 @@ OpenCodex 2.100.35 has its own session reuse, tool capture and quota detection f
 | Long chat in a fresh session | Keeps 180,000 bytes | Adds up to 300,000 bytes of earlier history |
 | Persistent HTTP 429 or 503 | Waits for `agy` to finish retrying | Stops on attempt two (429) or four (503) |
 | Tool call the bridge misses | Hangs until `agy` times out | Fails after 15 seconds |
-| Command output in Codex code mode | Gemini can lose it by not passing it to `text()`, and retries blindly | Gemini is told to use `text()`, and a blank result says why it is blank |
+| Tool descriptions in Codex code mode | `agy` 1.5.26 or newer shows Gemini only tool names, so it guesses how to use them | Gemini sees the full descriptions, up to 32 KB in total |
+| Blank command output in Codex code mode | Gemini retries blindly | Gemini is told to pass output to `text()`, and a blank result says why it is blank |
 | Client tools | Up to 128, then code mode only | Up to 1,024, then code mode only |
 
 ## Session reuse and limits

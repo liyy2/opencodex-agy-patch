@@ -1,5 +1,5 @@
 diff --git a/src/adapters/agy-acp/acp.ts b/src/adapters/agy-acp/acp.ts
-index 92bdc360..62d9ced8 100644
+index 92bdc360..e8da6682 100644
 --- a/src/adapters/agy-acp/acp.ts
 +++ b/src/adapters/agy-acp/acp.ts
 @@ -13,9 +13,10 @@
@@ -44,7 +44,48 @@ index 92bdc360..62d9ced8 100644
    "swarm",
    "list_resources",
    "read_resource",
-@@ -216,27 +224,33 @@ export function acpSystemText(parsed: OcxParsedRequest): string {
+@@ -114,6 +122,16 @@ export function detectAcpSystemPromptMode(agentCapabilities: unknown): AcpSystem
+   return undefined;
+ }
+ 
++/** agy's own session settings: the built-ins to disable, and the MCP servers whose tools the model sees in full. */
++function toolMeta(
++  mcpServers: readonly object[], version: string | undefined, restrictLocalBuiltins: boolean, eagerServers: readonly string[],
++): Frame {
++  return {
++    disabledTools: agyDisabledTools(version, mcpServers.length > 0 || restrictLocalBuiltins),
++    ...(eagerServers.length ? { eagerMcpServers: eagerServers } : {}),
++  };
++}
++
+ export function sessionNewFrame(
+   id: JsonRpcId,
+   cwd: string,
+@@ -122,8 +140,9 @@ export function sessionNewFrame(
+   systemPromptMode: AcpSystemPromptMode = "session",
+   version?: string,
+   restrictLocalBuiltins = false,
++  eagerServers: readonly string[] = [],
+ ): Frame {
+-  const antigravity: Frame = { disabledTools: agyDisabledTools(version, mcpServers.length > 0 || restrictLocalBuiltins) };
++  const antigravity = toolMeta(mcpServers, version, restrictLocalBuiltins, eagerServers);
+   const params: Frame = { cwd, mcpServers, _meta: { antigravity } };
+   if (systemPrompt) {
+     if (systemPromptMode === "antigravity_meta") {
+@@ -137,9 +156,10 @@ export function sessionNewFrame(
+ 
+ export function sessionResumeFrame(
+   id: JsonRpcId, sessionId: string, cwd: string, mcpServers: readonly object[] = [], version?: string, restrictLocalBuiltins = false,
++  eagerServers: readonly string[] = [],
+ ): Frame {
+-  const disabledTools = agyDisabledTools(version, mcpServers.length > 0 || restrictLocalBuiltins);
+-  return { jsonrpc: "2.0", id, method: "session/resume", params: { sessionId, cwd, mcpServers, _meta: { antigravity: { disabledTools } } } };
++  const antigravity = toolMeta(mcpServers, version, restrictLocalBuiltins, eagerServers);
++  return { jsonrpc: "2.0", id, method: "session/resume", params: { sessionId, cwd, mcpServers, _meta: { antigravity } } };
+ }
+ 
+ export function setConfigOptionFrame(id: JsonRpcId, sessionId: string, configId: string, value: string): Frame {
+@@ -216,27 +236,33 @@ export function acpSystemText(parsed: OcxParsedRequest): string {
  }
  
  /**
@@ -98,7 +139,7 @@ index 92bdc360..62d9ced8 100644
  }
  
  /**
-@@ -389,6 +403,45 @@ function tryClipBoundaryBlock(
+@@ -389,6 +415,45 @@ function tryClipBoundaryBlock(
    }
  }
  
@@ -144,7 +185,7 @@ index 92bdc360..62d9ced8 100644
  /**
   * Flatten the conversation into the single text block one ACP prompt carries. ACP has no
   * multi-message history on session/prompt. System text is included only when the CLI did not
-@@ -480,12 +533,18 @@ export function isCodexMetadataUserText(text: string): boolean {
+@@ -480,12 +545,18 @@ export function isCodexMetadataUserText(text: string): boolean {
    return consumed > 0;
  }
  
@@ -164,7 +205,7 @@ index 92bdc360..62d9ced8 100644
  export function buildAcpPrompt(
    parsed: OcxParsedRequest,
    includeSystem: boolean,
-@@ -495,14 +554,8 @@ export function buildAcpPrompt(
+@@ -495,14 +566,8 @@ export function buildAcpPrompt(
    onStats?: (stats: AcpPromptStats) => void,
  ): string {
    const messages = parsed.context.messages;
@@ -181,7 +222,7 @@ index 92bdc360..62d9ced8 100644
    // Text alone cannot prove that a block is client metadata: a real request may consist solely of a supported tag.
    // Every non-empty user block newer than the latest substantive request therefore stays a priority block; only the
    // substantive request gets the latest-user allowance, so metadata-looking blocks never take it.
-@@ -543,45 +596,20 @@ export function buildAcpPrompt(
+@@ -543,45 +608,20 @@ export function buildAcpPrompt(
  
    // A short "go ahead" can refer to both an earlier request and the preceding proposal.
    const before = messages.slice(0, Math.max(latestUser, 0));
@@ -233,7 +274,7 @@ index 92bdc360..62d9ced8 100644
    if (!blocks.length) {
      const empty = "(empty)";
 diff --git a/src/adapters/agy-acp/adapter.ts b/src/adapters/agy-acp/adapter.ts
-index e44e6b40..1ee257fa 100644
+index e44e6b40..0bfa244c 100644
 --- a/src/adapters/agy-acp/adapter.ts
 +++ b/src/adapters/agy-acp/adapter.ts
 @@ -13,7 +13,8 @@
@@ -509,7 +550,7 @@ index e44e6b40..1ee257fa 100644
        if (tools.required) return fail("agy_acp_protocol", "required client tool was not called");
        if (!stopReason && refusedBuiltinPermission && !sawNonWhitespaceText) {
          return fail("agy_acp_cancelled", "built-in tool permission refused");
-@@ -1241,7 +1323,13 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
+@@ -1241,9 +1323,15 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
          const resumeCap = caps?.sessionCapabilities?.resume;
          supportsResume = resumeCap === true || (!!resumeCap && typeof resumeCap === "object" && !Array.isArray(resumeCap));
          // Under the delegation opt-in a turn may carry no client tools, so every routed session drops agy's local built-ins.
@@ -519,11 +560,14 @@ index e44e6b40..1ee257fa 100644
 +          const split = systemMode === "antigravity_meta" ? splitAcpReplay(turn.prompt!) : undefined;
 +          replayPrompt = split?.recent ?? turn.prompt;
 +          const sessionSystem = [systemOnSession ? system : "", split?.earlierHistory].filter(Boolean).join("\n\n");
-+          request("session/new", id => sessionNewFrame(id, workspace.dir, sessionSystem || undefined, tools.servers, systemMode, turn.version, AGY_ACP_DELEGATION));
++          request("session/new", id => sessionNewFrame(id, workspace.dir, sessionSystem || undefined, tools.servers, systemMode, turn.version, AGY_ACP_DELEGATION, tools.eagerServers));
 +        };
          if (resumeFrom && supportsResume) {
-           request("session/resume", id => sessionResumeFrame(id, resumeFrom!.sessionId, workspace.dir, tools.servers, turn.version, AGY_ACP_DELEGATION));
+-          request("session/resume", id => sessionResumeFrame(id, resumeFrom!.sessionId, workspace.dir, tools.servers, turn.version, AGY_ACP_DELEGATION));
++          request("session/resume", id => sessionResumeFrame(id, resumeFrom!.sessionId, workspace.dir, tools.servers, turn.version, AGY_ACP_DELEGATION, tools.eagerServers));
          } else if (resumeFrom) {
+           startFullReplay();
+         } else {
 @@ -1546,5 +1634,22 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
      else if (live && resumeFrom) onReply("session/resume", { sessionId: resumeFrom.sessionId, configOptions: live.configOptions }, undefined);
      else request("initialize", id => initializeFrame(id, deps.clientVersion ?? process.env.OPENCODEX_VERSION ?? "0.0.0"));
@@ -548,10 +592,10 @@ index e44e6b40..1ee257fa 100644
    }
  }
 diff --git a/src/adapters/agy-acp/client-tools.ts b/src/adapters/agy-acp/client-tools.ts
-index e3185f42..d9f2d202 100644
+index e3185f42..d038481c 100644
 --- a/src/adapters/agy-acp/client-tools.ts
 +++ b/src/adapters/agy-acp/client-tools.ts
-@@ -7,9 +7,14 @@ import { CODE_MODE_EXEC_TOOL_NAME, declaresCodeModeExec, namespacedToolName, req
+@@ -7,13 +7,20 @@ import { CODE_MODE_EXEC_TOOL_NAME, declaresCodeModeExec, namespacedToolName, req
  import { debugProviderDiagnostic } from "../../lib/debug";
  import { jsonUtf8Bytes } from "../../lib/json-byte-size";
  import { TRANSLATOR_MAX_CALL_ARGUMENT_BYTES } from "../../lib/translator-budget";
@@ -568,7 +612,13 @@ index e3185f42..d9f2d202 100644
  
  const TOOL_ARGUMENT_SHAPE = { maxDepth: 64, maxNodes: 10_000 };
  const LAZY_MCP_TOOL_NAME = "call_mcp_tool";
-@@ -21,7 +26,7 @@ const REDUCED_EXEC_DESCRIPTION_MARKER = "\n[...description truncated; discover t
+ const CODE_MODE_WAIT_TOOL_NAME = "wait";
++/** agy 1.6.4 showed the model a 48 KB eager description but not a 60 KB one, so a larger catalog stays lazy. */
++const MAX_EAGER_CATALOG_BYTES = 32 * 1024;
+ const MAX_REDUCED_EXEC_DESCRIPTION_BYTES = 16 * 1024;
+ const REDUCED_EXEC_DESCRIPTION_MARKER = "\n[...description truncated; discover the remaining nested helpers from ALL_TOOLS inside exec]";
+ 
+@@ -21,7 +28,7 @@ const REDUCED_EXEC_DESCRIPTION_MARKER = "\n[...description truncated; discover t
  export class AgyToolCatalogError extends Error {}
  
  function tooManyTools(count: number): AgyToolCatalogError {
@@ -577,7 +627,7 @@ index e3185f42..d9f2d202 100644
  }
  
  export { AGY_FORCED_TOOL_CHOICE_MESSAGE };
-@@ -51,7 +56,7 @@ function boundedCatalog(parsed: OcxParsedRequest): { request: OcxParsedRequest;
+@@ -51,7 +58,7 @@ function boundedCatalog(parsed: OcxParsedRequest): { request: OcxParsedRequest;
    const tools = parsed.context.tools;
    const choice = parsed.options.toolChoice;
    if (requiresToolCall(choice)) throw new AgyToolCatalogError(AGY_FORCED_TOOL_CHOICE_MESSAGE);
@@ -586,7 +636,7 @@ index e3185f42..d9f2d202 100644
    if (choice === "none" || (typeof choice === "object" && choice !== null)) return { request: parsed };
    if (tools.some(tool => !tool || typeof tool !== "object" || typeof tool.name !== "string")) {
      throw new AgyToolCatalogError("The client tool catalog contains an invalid tool definition.");
-@@ -96,7 +101,7 @@ function fillMissingArrayItems(value: unknown): unknown {
+@@ -96,7 +103,7 @@ function fillMissingArrayItems(value: unknown): unknown {
  // executes the resulting structured call with its regular sandbox and approvals.
  export async function stageClientTools(parsed: OcxParsedRequest, tmp: string) {
    const { request, declared } = boundedCatalog(parsed);
@@ -595,10 +645,12 @@ index e3185f42..d9f2d202 100644
    if (declared !== undefined) debugProviderDiagnostic("agy-acp", "tool-catalog", { declared, exposed: bridge.tools.length });
    // Canonical ordering keeps the staged MCP catalog and system prompt byte-identical across turns even
    // if the caller iterates tools in a different order, preventing spurious prompt-cache invalidation.
-@@ -110,15 +115,18 @@ export async function stageClientTools(parsed: OcxParsedRequest, tmp: string) {
+@@ -110,15 +117,22 @@ export async function stageClientTools(parsed: OcxParsedRequest, tmp: string) {
      { wire: bridge.emittedNameMap.get(CODEBUDDY_MCP_TOOL_PREFIX + tool.name)!, schema: tool.inputSchema },
    ]));
    const servers = [];
++  const codeMode = request.context.tools?.some(isCodexCodeModeExecTool) === true;
++  const eagerServers: string[] = [];
 +  let readyMarker: string | undefined;
    if (names.size) {
      const catalog = join(tmp, "client-tools.json");
@@ -612,28 +664,30 @@ index e3185f42..d9f2d202 100644
 -    servers.push({ name: CODEBUDDY_MCP_SERVER_NAME, command: process.execPath, args: codeBuddyMcpInvocation(helper, catalog), env: [] });
 +    const args = [...codeBuddyMcpInvocation(helper, catalog), REPORT_TOOLS_READY_FLAG, AGY_ACP_LIMITS_FLAG];
 +    servers.push({ name: CODEBUDDY_MCP_SERVER_NAME, command: process.execPath, args, env: [] });
++    // By default agy shows only tool names and a schema path that its disabled read_file cannot open.
++    if (codeMode && Buffer.byteLength(text, "utf8") <= MAX_EAGER_CATALOG_BYTES) eagerServers.push(CODEBUDDY_MCP_SERVER_NAME);
 +    readyMarker = toolsReadyMarker(catalog);
    }
    function capture(raw: unknown, sibling = false): { id: string; events: AdapterEvent[] } | undefined {
      if (!raw || typeof raw !== "object") return;
-@@ -150,6 +158,11 @@ export async function stageClientTools(parsed: OcxParsedRequest, tmp: string) {
+@@ -150,6 +164,11 @@ export async function stageClientTools(parsed: OcxParsedRequest, tmp: string) {
    const instruction = names.size ? [
      'The user is working in the Codex App project. Always use the tools of the "opencodex" MCP server for all local file, directory, and command work on that project; never call built-in file or command tools (such as read_file, write_file, edit_file, or run_command), because your own temporary directory is separate and built-in local tool permissions are denied.',
      'Call independent client tools together in one step (for example several reads or searches); their results will appear in the conversation history. Continue from actual results; report command output and changes you have verified.',
 +    // A session that starts from a compaction summary has no earlier exec calls to copy this from.
-+    ...(request.context.tools?.some(isCodexCodeModeExecTool) ? [CODE_MODE_RESULT_ECHO_SENTENCE] : []),
++    ...(codeMode ? [CODE_MODE_RESULT_ECHO_SENTENCE] : []),
 +    'The Codex App renders math only with \\( ... \\) for inline math and \\[ ... \\] for display math, so never use $ or $$ as math delimiters. Inside Markdown tables, write absolute values and norms with \\lvert ... \\rvert and \\lVert ... \\rVert, never a bare |, because every | splits a table cell.',
 +    "A long client tool result is cut in the middle, for example when it exceeds the call's max_output_tokens. Keep each call's whole output to about 400 lines of code; when the ranges you need add up to more, read them over several calls.",
 +    'Do not use your own schedule tool or other timers, because this chat cannot wake you later. To wait, use a client tool call that waits, such as a command that sleeps or polls until the work finishes, and continue the task when it returns.',
      'This is a replay of the same App conversation. Apply the latest user request to the preceding proposal. A clear go-ahead authorizes that proposal within its scope; preserve host approvals and sandbox limits.',
      'Tool calls and results are execution records. Use the actual outputs and exit codes. When the requested work and checks are complete, return the result and end the turn. Repeat a check only if something changed or the result left a specific question unanswered.',
      ...(declared !== undefined ? [
-@@ -158,5 +171,5 @@ export async function stageClientTools(parsed: OcxParsedRequest, tmp: string) {
+@@ -158,5 +177,5 @@ export async function stageClientTools(parsed: OcxParsedRequest, tmp: string) {
      'The following pairs map client tool names to their callable MCP names:',
      JSON.stringify(Array.from(names, ([alias, tool]) => [tool.wire, alias])),
    ].join("\n") : "";
 -  return { servers, instruction, required: bridge.requireToolCall, capture };
-+  return { servers, readyMarker, instruction, required: bridge.requireToolCall, capture };
++  return { servers, eagerServers, readyMarker, instruction, required: bridge.requireToolCall, capture };
  }
 diff --git a/src/adapters/agy-acp/earlier-history.ts b/src/adapters/agy-acp/earlier-history.ts
 new file mode 100644
