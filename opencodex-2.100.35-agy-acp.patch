@@ -1260,6 +1260,76 @@ index 9625ee61..1a513251 100644
   * transcript Codex holds keeps every tool output at full length and is replayed whole to the next
   * model the thread is switched to, so it can be several times larger than what agy reports. A
   * thread could show 8% of its window used while holding a 1.1M-token history, never compact, and
+diff --git a/src/adapters/anthropic-model-contract.ts b/src/adapters/anthropic-model-contract.ts
+index d591dd17..3ffdef7a 100644
+--- a/src/adapters/anthropic-model-contract.ts
++++ b/src/adapters/anthropic-model-contract.ts
+@@ -67,6 +67,11 @@ export function usesAdaptiveThinking(modelId: string): boolean {
+   return meetsFamilyMinimum(modelId, ADAPTIVE_THINKING_FAMILY_MINIMUMS);
+ }
+ 
++/** Models with conversation-bound thinking (platform.claude.com/docs/en/build-with-claude/preserved-thinking). */
++export function supportsPreservedThinking(modelId: string): boolean {
++  return meetsFamilyMinimum(modelId, { opus: [5, 5], sonnet: [5, 5], haiku: [5, 5], fable: [5, 1], mythos: [5, 1] });
++}
++
+ /**
+  * Sonnet 5.5 only: `thinking.type` accepts only `adaptive` and `between_tools`. An explicit
+  * `disabled` 400s ("\"thinking.type.disabled\" is not supported for this model. Use
+diff --git a/src/adapters/anthropic.ts b/src/adapters/anthropic.ts
+index d56cd5e6..5462ab90 100644
+--- a/src/adapters/anthropic.ts
++++ b/src/adapters/anthropic.ts
+@@ -48,6 +48,7 @@ import {
+   planAnthropicServerTools,
+ } from "./anthropic/advisor-tool";
+ import { applyAnthropicPerMessageEffort } from "./anthropic/per-message-effort";
++import { applyThinkingBlockBinding } from "./anthropic/thinking-binding";
+ import {
+   claudeFamilyVersion,
+   defaultsToProgressUpdates,
+@@ -438,6 +439,8 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
+       normalizeTtlOrdering(body);
+       // Experimental, default off (#6895): pin the top-level effort and carry changes as effort messages.
+       applyAnthropicPerMessageEffort({ provider, parsed, incoming, body, headers, url, isOAuth, chatLineage: resolveTranslatedAnthropicSessionKey(parsed, incoming) });
++      // After the effort pin above, which compares `thinking` with the chat's previous turn.
++      mergeAnthropicBetaHeader(headers, applyThinkingBlockBinding(body, provider, parsed.modelId));
+ 
+       const request = {
+         url,
+diff --git a/src/adapters/anthropic/thinking-binding.ts b/src/adapters/anthropic/thinking-binding.ts
+new file mode 100644
+index 00000000..890d4751
+--- /dev/null
++++ b/src/adapters/anthropic/thinking-binding.ts
+@@ -0,0 +1,27 @@
++import { anthropicProviderClass, messagesBodyHasOpaqueState } from "../../protocols/opaque-state";
++import type { OcxProviderConfig } from "../../types";
++import { supportsPreservedThinking } from "../anthropic-model-contract";
++import { THINKING_BINDING_BETA } from "./beta-body-pairs";
++
++const AZURE_FOUNDRY_HOST_SUFFIX = ".services.ai.azure.com";
++
++function acceptsThinkingBinding(provider: OcxProviderConfig): boolean {
++  return anthropicProviderClass(provider) === "first-party"
++    || new URL(provider.baseUrl).hostname.toLowerCase().endsWith(AZURE_FOUNDRY_HOST_SUFFIX);
++}
++
++/**
++ * These models sign each thinking block against the exact history before it, and refuse the whole
++ * request when that history changed. OpenCodex does change it: images are resized as a chat grows,
++ * resized again after a proxy restart, and can be left out of a summary. Ask the provider to drop only
++ * the affected blocks. Returns the beta that must accompany the field.
++ */
++export function applyThinkingBlockBinding(
++  body: Record<string, unknown>, provider: OcxProviderConfig, modelId: string,
++): string[] {
++  const thinking = body.thinking as { type?: string } | undefined;
++  if (thinking?.type !== "adaptive" || !messagesBodyHasOpaqueState(body)
++    || !supportsPreservedThinking(modelId) || !acceptsThinkingBinding(provider)) return [];
++  body.thinking = { ...thinking, block_binding: { prefix_mismatch_behavior: "drop_block" } };
++  return [THINKING_BINDING_BETA];
++}
 diff --git a/src/adapters/codebuddy/mcp-server.ts b/src/adapters/codebuddy/mcp-server.ts
 index 706952fe..0be1f535 100644
 --- a/src/adapters/codebuddy/mcp-server.ts
@@ -2138,21 +2208,26 @@ index 47e0817d..6299c3e4 100644
      // Direct decoders already own current function names (including legacy Chat functions).
      // Project only those names; bridging the conversation would retain its reasoning twice.
 diff --git a/src/server/responses/request-sidecar-auth.ts b/src/server/responses/request-sidecar-auth.ts
-index 93de561d..4e339fe6 100644
+index 93de561d..a050d4b2 100644
 --- a/src/server/responses/request-sidecar-auth.ts
 +++ b/src/server/responses/request-sidecar-auth.ts
-@@ -171,7 +171,10 @@ export async function prepareResponsesSidecarAuth(
+@@ -171,8 +171,14 @@ export async function prepareResponsesSidecarAuth(
    const skipVision = visionDescribeTerminal || options.comboOmitImages === true;
    const routedCompaction = parsed._compactionRequest === true
      && (!supportsNativeResponsesCompactionTrigger(route.provider) || parsed._portableCompaction === true);
 -  const preserveCompactionPrefix = routedCompaction && transportState.adapter.name === "anthropic";
+-  if (routedCompaction) parsed.context.messages = omitEarlierCompactionImages(parsed.context.messages);
 +  // The summary keeps the ordinary request's tools and system prompt: Anthropic then reads its
 +  // prompt cache, and the Antigravity CLI continues the chat's own kept agy session.
 +  const preserveCompactionPrefix = routedCompaction
 +    && (transportState.adapter.name === "anthropic" || transportState.adapter.name === "agy-acp");
-   if (routedCompaction) parsed.context.messages = omitEarlierCompactionImages(parsed.context.messages);
++  // Anthropic just read these images from its prompt cache; a note in their place would resend the whole chat uncached.
++  if (routedCompaction && transportState.adapter.name !== "anthropic") {
++    parsed.context.messages = omitEarlierCompactionImages(parsed.context.messages);
++  }
    const needsOpenAiVision = !skipVision
      && shouldResolveOpenAiVisionSidecar(responsesVisionConfig(requestContext), route.provider, route.modelId, parsed, route.providerName,
+       visionAdmissionScope(config, options));
 diff --git a/src/types/request.ts b/src/types/request.ts
 index cdba04d1..82c690cf 100644
 --- a/src/types/request.ts

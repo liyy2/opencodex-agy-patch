@@ -1,6 +1,6 @@
 # Gemini in Codex through the Antigravity CLI
 
-This [patch](opencodex-2.100.35-agy-acp.patch) for [OpenCodex](https://github.com/lidge-jun/opencodex) **2.100.35** lets Gemini run subagents in Codex, compact its own chats and continue one `agy` session across tool calls. It uses the `antigravity-acp` provider and the Google account signed in to `agy` on the proxy host.
+This [patch](opencodex-2.100.35-agy-acp.patch) for [OpenCodex](https://github.com/lidge-jun/opencodex) **2.100.35** lets Gemini run subagents in Codex, compact its own chats and continue one `agy` session across tool calls. It uses the `antigravity-acp` provider and the Google account signed in to `agy` on the proxy host. It also fixes [Claude chats that get stuck](#claude-chats) after a compaction or a proxy restart.
 
 **Keep the proxy on a trusted, single-user loopback listener.** This patch allows local subagents, memory turns, automatic compaction, combo routing and fallback by default. It leaves your model choices unchanged. OpenCodex still refuses remote ACP requests, but a relay that hides the original peer can make them appear local. Starting the proxy with `OCX_AGY_ACP_DELEGATION=1` admits remote requests too.
 
@@ -77,6 +77,17 @@ A fresh session can lose older history, so consider `/compact` before changing m
 - **Account verification.** Google verification notices, API errors and executor failures appear as errors in Codex when they are the CLI's whole answer. If asked to verify, run `agy` on the proxy host, send a message, follow the verification link and retry.
 - **Logs.** The patch reads retries from a private `agy` log in the session workspace. That log is deleted with the workspace.
 
+## Claude chats
+
+Newer Claude models (Opus, Sonnet and Haiku 5.5 and later, Fable 5.1 and later) sign each thinking block against the exact history before it. If that history changes, the provider refuses the whole request with `Invalid signature in thinking block`, and every later message in the chat fails the same way.
+
+Stock 2.100.35 changes the history of chats with images in two cases:
+
+- **Compaction** replaces images from before the last finished answer with a text note.
+- **A proxy restart** forgets how each image was resized, so older images are resized again. A chat needs more than six images for this to happen.
+
+With this patch, OpenCodex asks Anthropic and Azure AI Foundry to drop only the affected thinking blocks, and Claude compaction keeps the images. Keeping them also lets the summary reuse the cached history instead of paying to send it again.
+
 ## Optional setup
 
 ### Hand-maintained Codex model catalog
@@ -117,6 +128,6 @@ patch --dry-run -R -p1 -d "$pkg" < "$patch_file" &&
 
 ## Verification and license
 
-Applying this patch to the npm release of 2.100.35 reproduced all 3,240 source files from the running Linux installation byte for byte. Reversing it restored all 3,237 original files. The installer and undo steps were also checked against 2.100.11.
+Applying this patch to the npm release of 2.100.35 reproduced all 3,241 source files from the running Linux installation byte for byte. Reversing it restored all 3,237 original files. The installer and undo steps were also checked against 2.100.11.
 
 The session reuse design in the 2.100.11 patch draws on Multica PR 11690. The patches follow OpenCodex's [MIT license](LICENSE).
